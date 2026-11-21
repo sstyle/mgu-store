@@ -14,8 +14,8 @@ It installs:
 - **Python**, for apps the head unit builds from source;
 - the **internet uplink**, for internet through a USB adapter, an LTE stick, a tethered phone or Wi-Fi.
 
-iDrive 8 is not yet tested on a real car. On iDrive 8,
-installs and removals take effect at the next head-unit restart.
+On iDrive 8, installs and removals take effect at the next head-unit
+restart.
 
 ## Screenshots
 
@@ -140,9 +140,11 @@ The Store comes with these sources: this repository,
 [idrive7-apps](https://github.com/cauliflowermossgrape/idrive7-apps),
 [idrive-apps](https://github.com/robertnisipeanu/idrive-apps) (with the
 renderer that draws on the instrument cluster and the HUD, and the CarPlay
-map on the instrument cluster) and
+map on the instrument cluster),
 [car-apps](https://github.com/IterioDev/car-apps) (IterioDev's apps and
-tools, most of them for iDrive 8 only, at its newest x.y.z tag).
+tools, most of them for iDrive 8 only, at its newest x.y.z tag) and
+[idrive7-system-monitor](https://github.com/hexlay/idrive7-system-monitor)
+(System Monitor, iDrive 7 only).
 
 To add one: Settings → **Add source**, then type `owner/repo`, a GitHub
 link, or the `https://` address of a `catalog.json`. For a GitHub

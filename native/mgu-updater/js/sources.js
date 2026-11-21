@@ -49,6 +49,8 @@ const PART_PARALLEL = 6;
 // what one queue's installs keep (batchCache): repo files by git id, and the last whole repo read
 const BATCH_BYTES = 64 << 20;
 const WHOLE_BYTES = 96 << 20;
+const DISK_BLOB_BYTES = 160 << 20;
+const GIT_ID = /^[0-9a-f]{40}$/;
 // a root-service package's mguService: the capability the tool made of it provides
 const SERVICE_KINDS = ['renderer', 'tether'];
 // Packed components carry one fixed mtime: the same tree gives the same bytes.
@@ -67,6 +69,11 @@ function readJsonFile(file) {
 
 /* Writes a root-only file by rename: no reader sees it half written. */
 function writePrivate(file, text) {
+    try {
+        if (fs.readFileSync(file).equals(Buffer.isBuffer(text) ? text : Buffer.from(text))) {
+            return;
+        }
+    } catch (e) { /* not there yet */ }
     const tmp = `${file}.tmp`;
     try {
         fs.unlinkSync(tmp);
@@ -193,8 +200,10 @@ function isFileInside(root, rel) {
 
 const SKIP = (name) => name === '.git' || name === '.DS_Store' || name.indexOf('._') === 0;
 
+const WALK_FILES = 20000;
+
 /* The regular files under root/rel, { name (relative to rel), data, mode };
- * links are left out, at most maxBytes in all. */
+ * links are left out, at most maxBytes and WALK_FILES files in all. */
 function walkInside(root, rel, maxBytes) {
     const out = [];
     let total = 0;
@@ -213,8 +222,10 @@ function walkInside(root, rel, maxBytes) {
                 walk(path.join(dir, name), relName);
             } else if (st.isFile()) {
                 total += st.size;
-                if (total > maxBytes || out.length >= 20000) {
-                    throw new Error(`${rel}: more than ${maxBytes} bytes`);
+                if (total > maxBytes || out.length >= WALK_FILES) {
+                    const files = total <= maxBytes;
+                    const what = files ? `${WALK_FILES} files` : `${maxBytes} bytes`;
+                    throw Object.assign(new Error(`${rel ? `the folder ${rel}` : 'the source folder'} holds more than ${what}`), { tooBig: true, files });
                 }
                 out.push({ name: relName, data: readInside(root, path.posix.join(rel, relName), st.size), mode: st.mode & 0o777 });
             }
@@ -1023,7 +1034,8 @@ function missing(err) {
  * repo's files ({ name relative to the repo root, data, mode }) for a
  * repo-tree entry, those under the folder `under` when it is given; paths
  * (partPaths), when given, lets a reader read only the files under them
- * (marked `partial`). */
+ * (a GitHub reader marks them `partial`: a build that fails with only
+ * those runs again with the whole repo). */
 
 /* The paths a repo-tree entry is made from, for a reader to read only
  * those: a component's folder (a service or preload tool: the one file of
@@ -1045,29 +1057,136 @@ function partPaths(entry) {
     return spec.paths[0] === '' ? null : spec.paths;
 }
 
+/* The paths an app a build script makes is built from when its repo is
+ * too big to hand the build whole: its folder, the files its build.shared
+ * names and the script. */
+function buildPaths(entry) {
+    const b = entry.buildSpec || {};
+    return [entry.path].concat(Array.isArray(b.shared) ? b.shared : [], [b.python, b.node])
+        .filter((p) => typeof p === 'string' && safeRel(p));
+}
+
 /* What the installs of one run of the updater's queue keep for each other
  * (Updater.next clears it when the queue is empty): commits' trees (by
  * repo and commit), repo files by their git id, at most BATCH_BYTES, and
- * the last whole repo read, when it unpacked to at most WHOLE_BYTES. */
-function batchCache() {
+ * the last whole repo read, when it unpacked to at most WHOLE_BYTES. With
+ * dir, the repo files also stay there by their git id for the next runs (a
+ * repo's shared build files are not read again for each app installed on
+ * its own), at most maxDisk bytes: before a file is written, the least
+ * recently used ones the current install does not use go first, and a file
+ * that still does not fit is kept for this run only. drop() empties dir. */
+function batchCache(dir, maxDisk) {
+    const cap = maxDisk || DISK_BLOB_BYTES;
+    const file = (id) => (dir && GIT_ID.test(id) ? path.join(dir, id) : null);
+    // dir as this run sees it: name -> { size, t } (last used), and their bytes
+    let disk = null;
+    let diskBytes = 0;
+    const onDisk = () => {
+        if (!disk) {
+            disk = new Map();
+            diskBytes = 0;
+            try {
+                fs.readdirSync(dir).forEach((n) => {
+                    const st = fs.statSync(path.join(dir, n));
+                    disk.set(n, { size: st.size, t: st.mtime.getTime() });
+                    diskBytes += st.size;
+                });
+            } catch (e) { /* none kept */ }
+        }
+        return disk;
+    };
+    const forget = (n) => {
+        rmQuiet(path.join(dir, n));
+        diskBytes -= disk.get(n).size;
+        disk.delete(n);
+    };
+    // makes room for n more bytes, sparing the files in inUse; whether they fit
+    const room = (n, inUse) => {
+        const kept = onDisk();
+        if (diskBytes + n <= cap) {
+            return true;
+        }
+        const spare = Array.from(kept.keys()).filter((k) => !inUse.has(k)).sort((a, b) => kept.get(a).t - kept.get(b).t);
+        if (diskBytes - spare.reduce((b, k) => b + kept.get(k).size, 0) + n > cap) {
+            return false;
+        }
+        while (diskBytes + n > cap) {
+            forget(spare.shift());
+        }
+        return true;
+    };
     return {
         trees: new Map(),
         blobs: new Map(),
         bytes: 0,
         whole: null,
-        keep(id, data) {
+        // inUse: the git ids of the files the current install reads
+        keep(id, data, inUse) {
             if (!this.blobs.has(id) && this.bytes + data.length <= BATCH_BYTES) {
                 this.blobs.set(id, data);
                 this.bytes += data.length;
             }
+            const f = file(id);
+            if (f && !onDisk().has(id) && room(data.length, inUse)) {
+                try {
+                    mkdirPrivate(dir);
+                    writePrivate(f, data);
+                    disk.set(id, { size: data.length, t: Date.now() });
+                    diskBytes += data.length;
+                } catch (e) { /* kept for this run only */ }
+            }
+        },
+        // a file by its git id: this run's, else the one kept in dir when it still is that file
+        blob(id) {
+            if (this.blobs.has(id)) {
+                return this.blobs.get(id);
+            }
+            const f = file(id);
+            let data = null;
+            try {
+                data = f ? fs.readFileSync(f) : null;
+            } catch (e) { /* not kept */ }
+            if (!data) {
+                return null;
+            }
+            const kept = onDisk().get(id);
+            if (gitBlobId(data) !== id) {
+                if (kept) {
+                    forget(id);
+                } else {
+                    rmQuiet(f);
+                }
+                return null;
+            }
+            const now = new Date();
+            try {
+                fs.utimesSync(f, now, now);
+            } catch (e) { /* its age stays */ }
+            if (kept) {
+                kept.t = now.getTime();
+            }
+            return data;
         },
         clear() {
             this.trees.clear();
             this.blobs.clear();
             this.bytes = 0;
             this.whole = null;
+            disk = null;
+        },
+        drop() {
+            try {
+                fs.readdirSync(dir).forEach((n) => rmQuiet(path.join(dir, n)));
+            } catch (e) { /* none kept */ }
+            disk = null;
         }
     };
+}
+
+function rmQuiet(file) {
+    try {
+        fs.unlinkSync(file);
+    } catch (e) { /* gone */ }
 }
 
 /* A file's git id (a tree entry's sha). */
@@ -1116,8 +1235,37 @@ function folderReader(root, ctx) {
             }
             return Promise.resolve().then(() => readInside(root, url.replace(/^\.\//, ''), entry.artifact.size));
         },
-        files: (commit, onProgress, under) => Promise.resolve().then(() => walkInside(root, under || '', ctx.maxBuildBytes)
-            .map((f) => (under ? Object.assign(f, { name: `${under}/${f.name}` }) : f))),
+        // with paths, the files under each (one not there left out, but the first), at most maxBuildBytes in all
+        files: (commit, onProgress, under, paths) => Promise.resolve().then(() => {
+            if (!paths) {
+                return walkInside(root, under || '', ctx.maxBuildBytes).map((f) => (under ? Object.assign(f, { name: `${under}/${f.name}` }) : f));
+            }
+            const max = ctx.maxBuildBytes;
+            const seen = new Set();
+            let total = 0;
+            return paths.reduce((out, p, i) => {
+                let st;
+                try {
+                    st = fs.lstatSync(safePath(root, p));
+                } catch (e) {
+                    if (i && e.code === 'ENOENT') {
+                        return out;
+                    }
+                    throw e;
+                }
+                let got;
+                try {
+                    got = (st.isDirectory() ? walkInside(root, p, max - total).map((f) => Object.assign(f, { name: `${p}/${f.name}` }))
+                        : st.isFile() ? [{ name: p, data: readInside(root, p, max - total), mode: st.mode & 0o777 }] : [])
+                        .filter((f) => !seen.has(f.name) && seen.add(f.name));
+                } catch (e) {
+                    // past the first path, the limit is what is left of it
+                    throw i && e.tooBig && !e.files ? Object.assign(new Error(`${paths.join(', ')} hold more than ${max} bytes`), { tooBig: true }) : e;
+                }
+                total += got.reduce((n, f) => n + f.data.length, 0);
+                return out.concat(got);
+            }, []);
+        }),
         icon: (entry) => (/^https:\/\//.test(entry.icon.ref) ? ctx.net.get(entry.icon.ref, ua(ctx.version), 'icon.png', ICON_BYTES)
             : iconOf(entry, (rel, max) => Promise.resolve().then(() => {
                 if (!safeRel(rel)) {
@@ -1786,7 +1934,7 @@ function githubReader(s, ctx) {
                 throw new Error(`${want.length} files`);
             }
             const total = want.reduce((n, e) => n + sizeOf(e), 0);
-            const got = new Map(want.filter((e) => batch && batch.blobs.has(e.sha)).map((e) => [e, batch.blobs.get(e.sha)]));
+            const got = new Map(want.map((e) => [e, batch ? batch.blob(e.sha) : null]).filter((x) => x[1]));
             const share = new Map(Array.from(got.keys()).map((e) => [e, sizeOf(e)]));
             const show = () => {
                 if (onProgress) {
@@ -1828,9 +1976,10 @@ function githubReader(s, ctx) {
                     });
             };
             const missing = want.filter((e) => !got.has(e)).sort((a, b) => sizeOf(b) - sizeOf(a));
+            const inUse = new Set(want.map((e) => e.sha));
             return (missing.length ? read(missing, false) : Promise.resolve()).then(() => want.map((e) => {
                 if (batch) {
-                    batch.keep(e.sha, got.get(e));
+                    batch.keep(e.sha, got.get(e), inUse);
                 }
                 return { name: e.path, data: got.get(e), mode: e.mode === '100755' ? 0o755 : 0o644 };
             }));
@@ -2155,7 +2304,7 @@ function label(s) {
 
 module.exports = {
     load, save, checkStored, writePrivate, mkdirPrivate, reader, label, usbSources, mountPoints,
-    repoCatalog, contentSpec, contentOf, partPaths, batchCache, contentThen, packComponent, serviceUnit, preloadFiles, subtree, packageInfo, packageEntry, readInside, walkInside, authError,
+    repoCatalog, contentSpec, contentOf, partPaths, buildPaths, batchCache, contentThen, packComponent, serviceUnit, preloadFiles, subtree, packageInfo, packageEntry, readInside, walkInside, authError,
     renameable, renameApp, packageId, uuid5, orderBranches, entryIcons, isIcon, safePath, parseRefs, REPO, CHANNEL, PACKAGE, ICON_BYTES,
     RATE_LIMIT
 };
