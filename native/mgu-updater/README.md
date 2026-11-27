@@ -24,7 +24,7 @@ Store and the phone page add and remove them:
 ```json
 { "schema": 1, "sources": [
   { "id": "mgu-store", "type": "github", "repo": "robertnisipeanu/mgu-store", "builtin": true },
-  { "id": "idrive7-apps", "type": "github", "repo": "cauliflowermossgrape/idrive7-apps", "channel": "branch" },
+  { "id": "cauliflowermossgrape_idrive7-apps", "type": "github", "repo": "cauliflowermossgrape/idrive7-apps", "channel": "branch" },
   { "id": "s-3f9a",    "type": "https",  "url": "https://example.org/repo/catalog.json" }
 ] }
 ```
@@ -152,9 +152,10 @@ an id wins. Sticks are only read, and no link on them is followed.
 
 ## Installing
 
-- Sources are read at start (after `first_check_s`), every
-  `check_interval_s`, when the uplink comes up, when a stick is put in, and
-  on request (the Store, `updater.js check`).
+- Sources are read at start (after `first_check_s`, which also covers an
+  uplink that comes up before then), every `check_interval_s`, when the
+  uplink comes up, when a stick is put in, and on request (the Store,
+  `updater.js check`).
 - Installs run on request, one at a time; later requests queue. The deploy
   tool's own update goes first, the Store's last. The updater installs
   nothing unasked, except to set up again what a firmware update left not
@@ -264,6 +265,50 @@ It listens on port `web_port` (8470) of the hotspot address
 token each time it is turned on; without it the page says *Scan the code
 in the Store*.
 
+## Usage statistics
+
+Once a UTC day, after a check that read a network source, the updater
+sends one anonymous ping to `stats_url`: one HTTPS POST through the fetch
+uid, 10 s at most, never tried again. Whatever happens to it changes
+nothing else, and a day whose ping did not get through is tried at the
+next check. The Store's switch (`stats`, below) turns it off; off, nothing
+is sent and what waited is dropped. An empty `stats_url` sends nothing.
+
+```json
+{ "v": 1, "hmi": "ID7", "hw": "mgu-high", "istep": "P18_23w44.2",
+  "versions": { "store": { "v": "0.9.41", "src": "robertnisipeanu/mgu-store" }, "updater": { "v": "0.8.52", "src": "installer" },
+    "deploy": { "v": "0.8.27", "src": "robertnisipeanu/mgu-store" }, "render": { "v": "0.6.16", "src": "robertnisipeanu/mgu-store" },
+    "uplink": { "v": "0.7.13", "src": "robertnisipeanu/mgu-store" } },
+  "apps": [ { "id": "doom", "v": "1.0.1", "src": "cauliflowermossgrape/idrive7-apps" } ],
+  "sources": [ "robertnisipeanu/mgu-store", "cauliflowermossgrape/idrive7-apps" ],
+  "events": { "installed": [ { "id": "doom", "src": "cauliflowermossgrape/idrive7-apps" } ],
+    "failed": [ { "id": "gauges", "code": "download" } ], "sources_added": [], "sources_removed": [] },
+  "first_this_month": true, "first_ever": false, "new_install": false }
+```
+
+- `first_ever`: no ping has got through before. `new_install`: also, the
+  updater's state folder is under a day old (the oldest modification time
+  among its entries, read only), so the Store was installed within the
+  last day.
+- `hw` and `istep`: the hardware variant and build train of the
+  firmware string (`unit.firmware`), each left out when it has none.
+- `versions`: each with its source, `src`: the public repo it was
+  installed from, or `installer` when an installer put it there. A
+  component from any other source is left out.
+- `apps` and `sources`: only GitHub sources whose repo said it is public
+  when read, and what was installed from them (also from a stick's copy
+  of one) while the source lists it. A source that needs a sign-in, an
+  https catalog, a folder and any other stick are never named, nor
+  anything installed from them.
+- `events`: first installs and failed installs since the last ping that
+  got through, each list at most 50, kept in `state/stats.json` (written
+  only when it changes); `failed` carries a fixed code (`requires`,
+  `checksum`, `check`, `refused`, `deploy`, `build`, `download`,
+  `other`), never the error itself. `sources_added` and
+  `sources_removed` compare the sources with the last ping's.
+- No id of the car or the install is sent. The ping goes through the
+  proxy when one is set.
+
 ## Configuration
 
 `updater.conf` (in the version folder) holds the defaults; `/var/opt/mgu-updater/updater.local.conf` overrides any key and
@@ -280,7 +325,10 @@ output as `build <id>: …` lines, and the deploy tool's output as `deploy:
 `/dev/shm/mgu-updater/updater.sock`, `0660 root:tm_oap_app` (every OAP app
 has that group). One JSON object per line. The daemon sends the full state
 on connect, after each request, and whenever it changes (at most every
-250 ms):
+250 ms). A client whose `hello` names a `language` gets each component's
+`texts` in that language and its base language only; one whose `hello` has
+`"progress": true` gets a download's progress as
+`{"type":"progress","busy":{…}}` between states (the state's `busy`):
 
 ```json
 { "type": "state", "updater": { "version": "0.4.0" }, "online": true, "privacy": "patched",
@@ -309,7 +357,7 @@ on connect, after each request, and whenever it changes (at most every
     "description": "…", "texts": { "de": { "title": "DOOM", "description": "…" } }, "author": "…",
     "icon": "/var/opt/mgu-updater/state/icons/…png",
     "mguHmi": ["ID7"], "compat": "yes", "provides": null, "service": null,
-    "listedId": null, "installAs": "doom", "blocked": null, "pendingReboot": false, "problem": null, "repair": null, "nextStart": null, "queued": false,
+    "listedId": null, "from": "cauliflowermossgrape/idrive7-apps", "installAs": "doom", "blocked": null, "pendingReboot": false, "problem": null, "repair": null, "nextStart": null, "queued": false,
     "previous": null, "requiredAlone": [], "error": null } ] }
 ```
 
@@ -323,7 +371,8 @@ on connect, after each request, and whenever it changes (at most every
   source states none; `icon` the kept icon's path, or null; `texts` the
   title and description in other languages, by the Store's language code
   (`de`, `pt-BR`, `zh-TW`), else null; `source` null for an installed
-  component without an origin.
+  component without an origin; `from` its source's repo or URL, also
+  once that source is removed.
 - `pendingReboot`: the change takes effect at the next start of the head
   unit; `nextStart` `install` or `remove` for an iDrive 8 app change queued
   for then (else null).
@@ -373,7 +422,9 @@ on connect, after each request, and whenever it changes (at most every
 
 Requests: `{"op":"status"}`, `{"op":"check"}`, `{"op":"install","id"}`
 (with its missing requirements first), from any app.
-`{"op":"hello","id","version"}` (no answer): a client says what it is.
+`{"op":"hello","id","version","language"?,"progress"?}` (no answer): a
+client says what it is; a `language` other than the one it named before
+sends it the state again.
 **Privileged** ones carry `"secret"`:
 
 | Request | Does |
@@ -383,7 +434,7 @@ Requests: `{"op":"status"}`, `{"op":"check"}`, `{"op":"install","id"}`
 | `{"op":"uninstall","id","tools"?}` | removes an `uninstallable` component (every app but the Store); then each of `tools`, which must be among the app row's `requiredAlone` |
 | `{"op":"setup","id"}` | Set up: a tool whose row has `needsSetup` set up again with its install step |
 | `{"op":"rollback","id"}` | Undo update: a component whose row has `previous` back to that version |
-| `{"op":"source-add","type":"github","repo":"o/r","channel"?}`, `{"op":"source-add","type":"https","url"}` | adds a source (id: the repo's name, else `s-<hex>`) and reads it |
+| `{"op":"source-add","type":"github","repo":"o/r","channel"?}`, `{"op":"source-add","type":"https","url"}` | adds a source (id: a removed source's of the same repo or URL, else `<owner>_<repo>` lowercased, else `s-<hex>`) and reads it |
 | `{"op":"source-probe","repo":"o/r"}` | `{"type":"probe","repo",status}`: what a GitHub repo can be added on. `ok` with `name` (the repo as GitHub spells it), `releases` (it has a release), `tags` (an x.y.z tag), `defaultBranch`, `branches` (at most 300) and `more` (there are more); `auth-needed`, `offline`, `rate-limited`, or `error` with `error`. A repo that is already a source is refused |
 | `{"op":"source-remove","id"}` | removes a source (not the built-in one); what it installed keeps it as its origin |
 | `{"op":"token-add","token","label"?}` | stores a token GitHub accepts, labelled (else with its account), and reads the sources that need one |
@@ -391,6 +442,7 @@ Requests: `{"op":"status"}`, `{"op":"check"}`, `{"op":"install","id"}`
 | `{"op":"login-start"}`, `{"op":"login-cancel"}` | GitHub sign-in, which adds a token |
 | `{"op":"proxy-set","url"}` | the proxy downloads go through (`""`: none), kept in `updater.local.conf`; the sources are read again |
 | `{"op":"web","enable":true\|false}` | the phone page on or off, kept across restarts |
+| `{"op":"stats","on":true\|false}` | usage statistics on or off (off drops what waits to be sent). The state's `stats`: `{ "on" }`, `null` without a `stats_url` |
 | `{"op":"logs","unit","lines"}` | `{"type":"logs","unit","text"}`: a journal (the updater's, the uplink's, the renderer's and the deploy tool's units; 1–1000 lines) |
 | `{"op":"uplink-prefer","kind"}` | the uplink's preferred connection: `wifi`, `usb`, `phone` (`""` for none) ("The uplink") |
 | `{"op":"wifi-enable","on":true\|false}`, `{"op":"wifi-5ghz","on":true\|false}`, `{"op":"wifi-scan"}`, `{"op":"wifi-connect","ssid","psk"?}`, `{"op":"wifi-forget","ssid"}` | the uplink's Wi-Fi ("The uplink") |
@@ -441,11 +493,12 @@ js/catalog.js            catalog parsing (schema 1 and 2), installed-vs-source p
 js/tar.js                .tar.gz in memory: reading a repo tarball, packing a component
 js/build.js              a repo's build script, as the build uid
 js/login.js              GitHub device-flow sign-in
-js/fetch.js              one download, as the fetch uid
+js/fetch.js              downloads, as the fetch uid
 js/certs.js              a server's certificate chain checked without its dates
 js/py/sitecustomize.py   a Python build's TLS: certificates checked without their dates
 js/client.js             socket client (Store app, command line)
 js/web.js                the phone page
+js/stats.js              the usage statistics ping
 updater.conf             defaults
 systemd/mgu-updater.service
 component.json           the tool component (deploy tool format); its unit runs in safe mode

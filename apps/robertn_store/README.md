@@ -65,8 +65,9 @@ USB, Settings) beside:
   step; Sign in with GitHub while `state.signin` is true; Add token), Proxy
   (Off or its address, with an updater that reports `state.proxy`: its page
   turns it on or off and sets its address, `http://` or `socks5://`, checked
-  before it is sent), Phone access, the head unit and versions, Check now,
-  Restart head unit.
+  before it is sent), Phone access, Share usage statistics (On or Off,
+  with an updater that reports `state.stats`: its page has the switch and
+  a short note), the head unit and versions, Check now, Restart head unit.
 
 Confirm steps are a sheet over the page, Cancel first. BACK leaves a page.
 The controller moves a focus ring over what a page has to press, and a
@@ -178,7 +179,8 @@ app's tile is hidden after an install that restarted the app manager
 (`tileHidden`); `Restart the head
 unit to finish setup` while the updater has not run since the Store was
 installed, which after the first install is until the next start; `Updater
-not running` once it has; `Safe mode` while the deploy tool's safe mode
+not running` once it has (while it installs or has installs waiting, the
+list stays up for 20 s first, as when it updates itself); `Safe mode` while the deploy tool's safe mode
 keeps our tools off, the updater's `safeMode`), **Leave safe mode** in safe
 mode (the start screen opens with the focus on it; hidden while an install runs; it asks
 the updater to leave it, and the tools start at the next start of the head
@@ -268,8 +270,10 @@ confirmed with OK, trimmed, is:
   the status line says why not (`Add source failed: Offline`, `GitHub limit
   reached. Try later or sign in.`, `… is already a source`, `the updater did not answer`
   after 30 s, `updater not running` when it goes away).
-- any other `https://host/path` address (the scheme in any case), a
-  catalog: `source-add` with `type: "https"`, `url`.
+- any other `https://host/path` address (the scheme in any case), or
+  `host/path` without the scheme when the host name has a dot (no GitHub
+  owner does), a catalog: `source-add` with `type: "https"`,
+  `url` (`https://host/path`).
 - anything else, a github.com address that is not a repo's included:
   `Not owner/repo or https://host/path: …` on the status line.
 

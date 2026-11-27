@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+## 0.8.63
+
+- The phone page's Add source takes a catalog address without `https://`.
+
+## 0.8.62
+
+- The updater asks the deploy tool and app-privacy again only when what their last answers rest on has changed, and at each periodic check, and reads the free space once for downloads close together.
+
+## 0.8.61
+
+- The updater uses less CPU at start and at each check: downloads close together share one download process, a check reuses the deploy tool's answer from just before, and a start reads the sources once and leaves files that are already right as they are.
+
+## 0.8.60
+
+- The updater runs in the head unit's slice for standard services, so it does not take CPU time ahead of the HMI.
+
+## 0.8.59
+
+- After the updater updates itself, it checks the new version against its built-in source, and against every source only when that one does not answer, and goes on with the queued updates straight away.
+
+## 0.8.58
+
+- A client can ask for the catalog texts of its own language only and for download progress on its own, and the updater checks installed components for changes without reading their files each time.
+
+## 0.8.57
+
+- A new GitHub source's id is made of its owner and repo, so two repos of the same name never share one, and the phone page names each component's source by its repo.
+
+## 0.8.56
+
+- A new source never takes over an installed component of a removed source, and the usage statistics name a component's source only while that source lists it.
+
+## 0.8.55
+
+- The usage statistics name the source each Store tool's version came from.
+
+## 0.8.54
+
+- The usage statistics tell a new Store install apart from an existing one sending its first report.
+
+## 0.8.53
+
+- Sends anonymous usage statistics once a day, with nothing from private sources. They can be turned off in the Store's Settings.
+
+## 0.8.52
+
+- Downloads and the phone page's server still running when the updater hands over to its new version stop quietly, with no error in the log.
+
 ## 0.8.51
 
 - Downloads, the checked package handed to the deploy tool, and builds on the unit go to RAM when there is room (to storage otherwise), so they are not written to the head unit's storage. Source listings and the updater's state files are written only when they change.
