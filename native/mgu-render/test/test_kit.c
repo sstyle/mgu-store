@@ -6,10 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
+#include "test_listener.h"
 
 #include "../src/kit.h"
 #include "../src/share.h"
@@ -18,15 +17,6 @@ static int fails, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; printf("FAIL %s:%d ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 #define S 1000000ull
-
-static int listen_at(const char *path)
-{
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    struct sockaddr_un sa = { .sun_family = AF_UNIX };
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 4) < 0) { perror(path); exit(1); }
-    return fd;
-}
 
 static void mkfile(const char *p)
 {
@@ -92,6 +82,18 @@ int main(void)
     CHECK(kit_may_send(&k, 2, t), "another app held by the first one's strikes");
     for (uint32_t u = 100; u < 100 + 2 * KIT_MAX_APPS; u++) kit_sent(&k, u, t + u);
     CHECK(kit_connected(&k, 100 + 2 * KIT_MAX_APPS - 1, t + 300) == 1, "the newest entry was lost");
+
+    /* 20 kit apps (more than 16) sent back in one pass come back: each keeps its own strike and its hold */
+    struct kit k2;
+    memset(&k2, 0, sizeof k2);
+    uint64_t t2 = 1000 * S;
+    for (uint32_t u = 500; u < 520; u++) kit_sent(&k2, u, t2);
+    int struck = 0, held = 0;
+    for (uint32_t u = 500; u < 520; u++) {
+        struck += kit_connected(&k2, u, t2 + S) == 1;
+        held += !kit_may_send(&k2, u, t2 + 10 * S);
+    }
+    CHECK(struck == 20 && held == 20, "20 kit apps sent back in one pass: %d kept their strike, %d their hold", struck, held);
 
     /* the listener lookup: a socket listening at the path, by the kernel's table, with no connection made */
     snprintf(p, sizeof p, "%s/renderd.sock", dir);

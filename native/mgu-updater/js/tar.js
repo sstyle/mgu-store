@@ -14,35 +14,43 @@
  */
 const zlib = require('zlib');
 
-/* Gunzips at most maxBytes; rejects past that without holding more. */
-function gunzipBounded(buf, maxBytes) {
+/* Gunzips a Buffer or readable stream up to maxBytes; rejects past that without holding more. */
+function gunzipBounded(input, maxBytes) {
     return new Promise((resolve, reject) => {
         const z = zlib.createGunzip();
         const parts = [];
         let total = 0;
         let failed = false;
+        const fail = (err) => {
+            if (!failed) {
+                failed = true;
+                z.destroy();
+                if (!Buffer.isBuffer(input) && input && typeof input.destroy === 'function') {
+                    input.destroy();
+                }
+                reject(err);
+            }
+        };
         z.on('data', (d) => {
             total += d.length;
             if (total > maxBytes) {
-                failed = true;
-                z.destroy();
-                reject(new Error(`unpacks to more than ${maxBytes} bytes`));
+                fail(new Error(`unpacks to more than ${maxBytes} bytes`));
                 return;
             }
             parts.push(d);
         });
-        z.on('error', (err) => {
-            if (!failed) {
-                failed = true;
-                reject(new Error(`not a gzip archive (${err.message})`));
-            }
-        });
+        z.on('error', (err) => fail(new Error(`not a gzip archive (${err.message})`)));
         z.on('end', () => {
             if (!failed) {
                 resolve(Buffer.concat(parts, total));
             }
         });
-        z.end(buf);
+        if (Buffer.isBuffer(input)) {
+            z.end(input);
+        } else {
+            input.on('error', fail);
+            input.pipe(z);
+        }
     });
 }
 
@@ -59,16 +67,15 @@ function octal(h, off, len) {
 
 /* The path records of a pax extended header ("<len> path=<value>\n"). */
 function paxPath(data) {
-    const text = data.toString('utf8');
     let i = 0;
     let found = null;
-    while (i < text.length) {
-        const sp = text.indexOf(' ', i);
-        const len = parseInt(text.slice(i, sp), 10);
+    while (i < data.length) {
+        const sp = data.indexOf(' ', i);
+        const len = parseInt(data.toString('utf8', i, sp), 10);
         if (!(len > 0) || sp < 0) {
             break;
         }
-        const rec = text.slice(sp + 1, i + len - 1);
+        const rec = data.toString('utf8', sp + 1, i + len - 1);
         const eq = rec.indexOf('=');
         if (rec.slice(0, eq) === 'path') {
             found = rec.slice(eq + 1);
@@ -167,19 +174,44 @@ function header(name, size, mode, mtime) {
     return h;
 }
 
-function tgz(entries, mtime) {
+const ZERO = Buffer.alloc(1024);
+
+function tarBuf(entries, mtime) {
     const parts = [];
     entries.forEach((e) => {
         parts.push(header(e.name, e.data.length, e.mode, mtime), e.data);
         const pad = (512 - (e.data.length % 512)) % 512;
         if (pad) {
-            parts.push(Buffer.alloc(pad));
+            parts.push(ZERO.slice(0, pad));
         }
     });
-    parts.push(Buffer.alloc(1024));
-    const out = zlib.gzipSync(Buffer.concat(parts), { level: 9 });
+    parts.push(ZERO);
+    return Buffer.concat(parts);
+}
+
+function tgz(entries, mtime) {
+    const out = zlib.gzipSync(tarBuf(entries, mtime), { level: 1 });
     out[9] = 3; // OS: Unix
     return out;
 }
 
-module.exports = { untgz, tgz, gunzipBounded };
+function tgzAsync(entries, mtime) {
+    let raw;
+    try {
+        raw = tarBuf(entries, mtime);
+    } catch (e) {
+        return Promise.reject(e);
+    }
+    return new Promise((resolve, reject) => {
+        zlib.gzip(raw, { level: 1 }, (err, out) => {
+            if (err) {
+                reject(err);
+                return;
+            }
+            out[9] = 3; // OS: Unix
+            resolve(out);
+        });
+    });
+}
+
+module.exports = { untgz, tgz, tgzAsync, gunzipBounded };

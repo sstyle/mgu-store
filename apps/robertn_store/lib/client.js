@@ -4,8 +4,9 @@
  * Needs only `net` and `events` (Node 8, and the OAP app sandbox).
  *
  *   const c = new UpdaterClient('/dev/shm/mgu-updater/updater.sock', { reconnectMs: 2000, secret });
+ *   c.on('connect', () => c.send({ op: 'hello', ... }));   // each connection, before its first state
  *   c.on('state', (st) => render(st));        // on connect and on every change
- *   c.on('reply-error', (msg, op) => ...);    // a request the updater refused
+ *   c.on('reply-error', (msg, op, rid) => ...);    // a request the updater refused
  *   c.on('probe', (answer) => ...);           // what a GitHub repo offers (sourceProbe)
  *   c.on('progress', (p) => ...);             // { busy }: a download's progress, once a hello asked for it
  *   c.connect();
@@ -46,6 +47,7 @@ class UpdaterClient extends EventEmitter {
         const sock = net.connect(this.path);
         this.sock = sock;
         sock.setEncoding('utf8');
+        sock.on('connect', () => this.emit('connect'));
         sock.on('data', (d) => {
             buf += d;
             let nl;
@@ -58,14 +60,10 @@ class UpdaterClient extends EventEmitter {
                 } catch (e) {
                     continue;
                 }
-                if (msg.type === 'state') {
-                    this.emit('state', msg);
-                } else if (msg.type === 'probe') {
-                    this.emit('probe', msg);
-                } else if (msg.type === 'progress') {
-                    this.emit('progress', msg);
+                if (msg.type === 'state' || msg.type === 'probe' || msg.type === 'progress') {
+                    this.emit(msg.type, msg);
                 } else if (msg.type === 'error') {
-                    this.emit('reply-error', msg.error, msg.op);
+                    this.emit('reply-error', msg.error, msg.op, msg.rid);
                 }
             }
         });

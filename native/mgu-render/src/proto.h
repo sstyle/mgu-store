@@ -79,7 +79,8 @@ struct mgu_video_head {
 
 /* client -> daemon, native only ("MR" + n: clear of every number the other dialects use) */
 enum {
-    X_MODE = 0x4d520001,    /* u32 mode (MODE_*): where the surface goes; before PLACE, or again to move it */
+    X_MODE = 0x4d520001,    /* u32 mode (MODE_*)[, u32 layout (LAYOUT_*, embed; none: LAYOUT_PAGE)]: where the surface
+                               goes; before PLACE, or again to move it. A layout only while X_READY offers it */
     X_GRAB = 0x4d520002,    /* u32 on[, u32 hold (HOLD_*)]: as MU_GRAB, events come as X_CCU; hold: the parts the HMI
                                doesn't get meanwhile, 0 or none = all three (the gate's file names them) */
     X_PIXMAP = 0x4d520003,  /* u32 id, u32 w, u32 h (1..GFX_PIXMAP_SIDE), u32 format (PIX_*), u32 filter (0 nearest,
@@ -88,13 +89,26 @@ enum {
                                packed (w * bytes per pixel per row), the whole padded to 4 */
     X_PALETTE = 0x4d520005, /* u32 id, 256 * 3 bytes RGB: an INDEX8 pixmap's colours, for the whole picture */
     X_FINGERS = 0x4d520006, /* u32 on: every finger of a gesture in a claim comes as X_FINGER, instead of TOUCH */
+    X_PNG = 0x4d520007,     /* u32 id, u32 max side (1..1024), then a PNG file: decoded, scaled down to fit max and
+                               kept as MI_IMAGE's picture id (same id space, limits and replace); X_PICTURE answers */
+    X_ATLAS_Z = 0x4d520008, /* u32 id, u32 w, u32 h, then a zlib stream of the w*h alpha bytes: as M_ATLAS */
 };
 
 /* pixmap formats */
 enum { PIX_RGBA_PREMUL = 1, PIX_RGBA_OPAQUE = 2, PIX_INDEX8 = 3 };
 
+#define X_READY_WORDS 27
+
 /* placement modes */
 enum { MODE_LAYER = 1, MODE_EMBED = 2 };
+/* embed layouts: which page template the app's own page names (js/hmi_template.js, LAYOUTS). LAYOUT_PAGE: the HMI's
+   regular app page, the box right of its back column; LAYOUT_WIDE: that page with the box the whole width (the back
+   arrow over the app); LAYOUT_WIDE_NOBACK: a full-screen page, the box the whole width, no back arrow;
+   LAYOUT_WIDE_NOBACK_TALL: that page, the box 12 rows taller, from the title bar's bottom edge. LAYOUT_WIDE and
+   LAYOUT_WIDE_NOBACK share a surface and a size; LAYOUT_WIDE_NOBACK_TALL has its own. X_READY's word 13 has the
+   bits of the first LAYOUTS_22 (the 22-word X_READY's), word 22 every one. */
+enum { LAYOUT_PAGE = 0, LAYOUT_WIDE = 1, LAYOUT_WIDE_NOBACK = 2, LAYOUT_WIDE_NOBACK_TALL = 3, LAYOUTS = 4 };
+#define LAYOUTS_22 3
 
 /* daemon -> client, all dialects */
 enum {
@@ -116,19 +130,25 @@ enum {
 /* daemon -> client, iterio and native */
 enum {
     EI_TOUCH = 105,   /* u32 phase (1 down, 2 move, 3 up), f32 x, f32 y logical px: a gesture that began in a claim */
-    EI_CLOSED = 106,  /* (none) the HMI was touched outside the claims: the user left the app, it is hidden (SHOW 0) */
+    EI_CLOSED = 106,  /* (none) an unclaimed HMI gesture hid the app (SHOW 0) */
 };
 
 /* daemon -> client, native only */
 enum {
     X_READY = 0x4d520101,   /* before E_READY: u32 native version, u32 modes (bit per MODE_*), u32 caps (CAP_*),
                                i32 embed box x y w h (0 0 0 0: no embed), i32 app area x y w h, u32 pixmap side,
-                               u32 refresh mHz */
-    X_STATE = 0x4d520102,   /* u32 mode, u32 on screen, u32 in front (the HMI shows the app's screen): on change */
+                               u32 refresh mHz, u32 layouts offered now (bit per LAYOUT_* below LAYOUTS_22),
+                               i32 x y w h of LAYOUT_WIDE's box, of LAYOUT_WIDE_NOBACK's (0 0 0 0 when not offered),
+                               u32 layouts offered now (bit per LAYOUT_*), i32 x y w h of LAYOUT_WIDE_NOBACK_TALL's
+                               box (0 0 0 0 when not offered): X_READY_WORDS */
+    X_STATE = 0x4d520102,   /* u32 mode, u32 on screen, u32 in front (the HMI shows the app's screen), u32 layout
+                               (LAYOUT_*, embed): on change, and after a refused X_MODE */
     X_CCU = 0x4d520103,     /* as EU_CCU */
     X_FINGER = 0x4d520104,  /* u32 phase (1 down, 2 move, 3 up, 4 cancel: its UP was lost, not a tap), u32 finger id
                                (0..15), f32 x, f32 y logical px: one finger of a gesture that began in a claim
                                (after X_FINGERS 1) */
+    X_PICTURE = 0x4d520105, /* u32 id, u32 w, u32 h: the picture X_PNG made, its size; 0 0 when there is none (an
+                               E_ERROR says why) */
 };
 
 enum {
@@ -141,6 +161,7 @@ enum {
     CAP_FINGERS = 64,       /* X_FINGERS: every finger, with its id (X_FINGER) */
     CAP_CONTROLLER_HOLD = 128, /* the loaded gate holds only the parts X_GRAB's hold names (else all three) */
     CAP_VIDEO_NV12 = 256,   /* video frame files may be NV12 (mgu_video_head format 1) */
+    CAP_PACKED = 512,       /* X_PNG / X_PICTURE / X_ATLAS_Z */
 };
 
 /* X_GRAB's hold: the parts of the controller the HMI doesn't get while the app grabs it */

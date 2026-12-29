@@ -26,6 +26,7 @@ const (
 	dbusNoAutoStart  = 0x2
 	dbusMethodReturn = 2
 	dbusError        = 3
+	dbusSignal       = 4
 
 	dbusFieldPath        = 1
 	dbusFieldInterface   = 2
@@ -75,30 +76,16 @@ type dbusProp struct {
 // dbusProps is an a{sv} in the order given.
 type dbusProps []dbusProp
 
-// dbusCall calls dest's member on path/iface with string arguments over the
-// system bus, all within timeout. A reply is nil; an error reply is a
-// *dbusErrorReply.
-func dbusCall(timeout time.Duration, dest, path, iface, member string, args ...string) error {
-	c, err := dialBus(timeout)
-	if err != nil {
-		return err
-	}
-	defer c.close()
-	vals := make([]any, len(args))
-	for i, a := range args {
-		vals[i] = a
-	}
-	_, err = c.call(dest, objPath(path), iface, member, strings.Repeat("s", len(args)), vals...)
-	return err
-}
-
 // dbusConn is one connection to the system bus. Each call has the
 // connection's timeout; any error but an error reply leaves it unusable.
+// signal, when set, gets the signals that arrive while a call waits for
+// its reply.
 type dbusConn struct {
 	c       net.Conn
 	r       *bufio.Reader
 	timeout time.Duration
 	serial  uint32
+	signal  func(dbusMsg)
 }
 
 func dialBus(timeout time.Duration) (*dbusConn, error) {
@@ -145,7 +132,7 @@ func (b *dbusConn) hello() error {
 }
 
 // call sends a method call with args encoded as sig and returns the reply's
-// values. Signals and replies to other calls are skipped.
+// values. Signals go to signal; replies to other calls are skipped.
 func (b *dbusConn) call(dest string, path objPath, iface, member, sig string, args ...any) ([]any, error) {
 	b.serial++
 	m, err := dbusMessage(b.serial, dest, path, iface, member, sig, args)
@@ -160,6 +147,9 @@ func (b *dbusConn) call(dest string, path objPath, iface, member, sig string, ar
 		msg, err := dbusRead(b.r)
 		if err != nil {
 			return nil, b.wrap(err)
+		}
+		if msg.typ == dbusSignal && b.signal != nil {
+			b.signal(msg)
 		}
 		if msg.replyTo != b.serial || msg.typ != dbusMethodReturn && msg.typ != dbusError {
 			continue
@@ -210,9 +200,10 @@ func dbusMessage(serial uint32, dest string, path objPath, iface, member, sig st
 	}
 	m := h.b
 	var flags byte
-	if dest == wpaDBus {
+	if dest == wpaDBus || dest == connmanDBus || strings.HasPrefix(dest, ":") {
 		// a call must never start the car's wpa_supplicant (the firmware
-		// has a D-Bus activation file for it)
+		// has a D-Bus activation file for it) or connman; a unique name
+		// starts nothing
 		flags = dbusNoAutoStart
 	}
 	copy(m, []byte{'l', dbusMethodCall, flags, 1})
@@ -292,6 +283,13 @@ func (e *dbusEnc) value(sig string, v any) error {
 		}
 		e.pad(2)
 		e.b = binary.LittleEndian.AppendUint16(e.b, x)
+	case "t":
+		x, ok := v.(uint64)
+		if !ok {
+			return bad
+		}
+		e.pad(8)
+		e.b = binary.LittleEndian.AppendUint64(e.b, x)
 	case "b":
 		x, ok := v.(bool)
 		if !ok {
@@ -598,6 +596,7 @@ type dbusMsg struct {
 	flags   byte
 	serial  uint32
 	replyTo uint32
+	dest    string
 	path    objPath
 	iface   string
 	member  string
@@ -606,7 +605,7 @@ type dbusMsg struct {
 }
 
 // dbusRead reads one message: its type and serial, the serial it replies
-// to, its path, interface and member, an error's name and the body's
+// to, its destination, path, interface and member, an error's name and the body's
 // values.
 func dbusRead(r io.Reader) (dbusMsg, error) {
 	h := make([]byte, 16)
@@ -652,6 +651,8 @@ func dbusRead(r io.Reader) (dbusMsg, error) {
 			msg.path = x
 		case string:
 			switch code[0] {
+			case dbusFieldDestination:
+				msg.dest = x
 			case dbusFieldErrorName:
 				msg.errName = x
 			case dbusFieldSignature:

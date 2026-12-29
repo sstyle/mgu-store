@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 1.8.4
+
+- Maintenance update for installing and removing privacy settings on older software versions.
+
+## 1.8.3
+
+- Restore the affected files after a partial write or a failed directory sync. Give each settings update its own temporary file.
+
+## 1.8.2
+
+- With a deploy tool that has "Restart pending" for it, an update on iDrive 7 takes effect at the next start of the head unit, with no restart of the apps; `check` reports `nextStart` until then.
+- The deploy tool checks the patch at the start an update takes effect, and goes back to the version before when it is not in place.
+- When one of MainApp's two bundles cannot be written, the other one is put back.
+
+## 1.8.1
+
+- On iDrive 7 MainApp 8.3.2, 8.2.10 and 8.2.0, a BMW app update interrupted while its registration is missing can resume under its original UID with its data intact. If the home cannot be reused, MainApp can install in a free slot with default settings and leave the old data in place. A staging failure leaves an installed app in place. A fresh install over its disk limit releases its UID after cleanup.
+
+## 1.8.0
+
+- Fixes three faults of MainApp that leave apps' uids taken for good, for every app: a power cut while MainApp writes an app's registry entry leaves the old entry or the new one, so MainApp keeps the app under its uid instead of installing it again under a new one (MainApp 8.3.2, 8.2.10, 8.2.0, 8.1.1 and MainApp-21 9.3.4, and 6.5.5 where its code matches 8.1.1's; on a full disk it writes the entry as it always did); an uninstall whose app made a folder only the app may enter removes the app's home and frees its uid; and a failed install of a new app frees its uid once its home is removed (both also on 6.4.8). Each runs MainApp's own code instead on any error.
+
+## 1.7.7
+
+- Uses less CPU and memory in the running app manager and when applying or reverting patches, stays resilient to module load order, and writes records and boot stamps durably across sudden power loss.
+
+## 1.7.6
+
+- Reduces repeated disk reads in the running app manager and speeds up startup verification and patching. Writes patched files more safely so an interrupted write cannot leave an empty file.
+
 ## 1.7.5
 
 - A start with MainApp's bundles and app-privacy as they were at the last start runs no Node: the boot unit compares checksums only.

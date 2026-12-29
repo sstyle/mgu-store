@@ -20,10 +20,11 @@ func TestBandHelpers(t *testing.T) {
 		"aa:aa:aa:aa:aa:01\t2462\t-60\t[WPA2-PSK-CCMP][ESS]\tDual\n" +
 		"aa:aa:aa:aa:aa:02\t5745\t-50\t[WPA2-PSK-CCMP][ESS]\tDual\n" +
 		"aa:aa:aa:aa:aa:03\t5745\t-55\t[WPA2-PSK-CCMP][ESS]\tFive\n")
-	if b := bandsOf(rows); !reflect.DeepEqual(b, map[string]int{"Dual": bit24 | bit5, "Five": bit5}) {
-		t.Fatalf("bands %v", b)
+	n, bands := bestNetworksWithBands(rows)
+	if !reflect.DeepEqual(bands, map[string]int{"Dual": bit24 | bit5, "Five": bit5}) {
+		t.Fatalf("bands %v", bands)
 	}
-	if n := bestNetworks(rows); n[0].SSID != "Dual" || n[0].Signal != -50 || n[0].bands != bit24|bit5 {
+	if n[0].SSID != "Dual" || n[0].Signal != -50 || n[0].bands != bit24|bit5 {
 		t.Fatalf("best %+v", n)
 	}
 	for list, want := range map[string]bool{freqList(freqs24): true, "2412": true, "": false, "2412 5180": false, "0": false} {
@@ -185,7 +186,7 @@ func TestCarWiFiBandFallback(t *testing.T) {
 // in range on 2.4 GHz that does not join there goes on every band; while
 // one is not in range at all, a scan on every channel looks for it.
 func TestCarWiFiBandSaved(t *testing.T) {
-	p, c, f := carProvider(t)
+	p, _, f := carProvider(t)
 	shown := wifiBandScan
 	wifiBandScan = 200 * time.Millisecond
 	t.Cleanup(func() { wifiBandScan = shown })
@@ -216,18 +217,97 @@ func TestCarWiFiBandSaved(t *testing.T) {
 	if f.called("Scan") > scans+1 {
 		t.Fatalf("%d band scans while joined", f.called("Scan")-scans)
 	}
-	_ = c
+}
+
+func TestBandWaitPerSSID(t *testing.T) {
+	p, _, _ := carProvider(t)
+	p.wpa = p.car
+	if err := p.car.writeSaved([]savedNet{{ssid: "A", open: true, band24: true}, {ssid: "B", open: true, band24: true}}); err != nil {
+		t.Fatal(err)
+	}
+	review := func(held bool) {
+		p.reviewBands(&wifiStatus{Link: "idle"}, map[string]string{"wpa_state": "INACTIVE"}, projSession{}, held)
+	}
+	p.bands["A"] = bit24
+	review(false)
+	expired := time.Now().Add(-2 * joinTimeout)
+	p.stuckSince["A"] = expired
+	p.bands["B"] = bit24
+	review(false)
+	if l := p.car.limited(); l["A"] || !l["B"] {
+		t.Fatalf("B inherited A's wait: %v", l)
+	}
+	p.stuckSince["B"] = expired
+	delete(p.bands, "B")
+	review(false)
+	p.bands["B"] = bit24
+	review(false)
+	if !p.car.limited()["B"] {
+		t.Fatal("time out of range counted")
+	}
+	p.stuckSince["B"] = expired
+	review(true)
+	review(false)
+	if !p.car.limited()["B"] {
+		t.Fatal("time while held counted")
+	}
+}
+
+func dualBandProvider(t *testing.T) (*wifiProvider, config, func() int) {
+	t.Helper()
+	scan := filepath.Join(t.TempDir(), "scan")
+	writeScan(t, scan, "aa:aa:aa:aa:aa:02\t5745\t-45\t[WPA2-PSK-CCMP][ESS]\tDual\tduallpass",
+		"aa:aa:aa:aa:aa:01\t2462\t-60\t[WPA2-PSK-CCMP][ESS]\tDual\tduallpass")
+	p, c, _ := testProvider(t, scan)
+	log := filepath.Join(t.TempDir(), "log")
+	t.Setenv(fakeLogEnv, log)
+	saves := func() int {
+		b, _ := os.ReadFile(log)
+		return strings.Count(string(b), "SAVE_CONFIG")
+	}
+	return p, c, saves
+}
+
+// mgu-wpa: a network an mgu-wpa without wpa-mgu-save-freq-list.patch saved
+// with its scan_freq only (no freq_list) is put right once: on 2.4 GHz only
+// it gets its freq_list, with Allow 5 GHz on it loses its scan_freq, each
+// saved once, and later reviews save nothing.
+func TestWiFiBandMGUHalfLimited(t *testing.T) {
+	for _, allow5 := range []bool{false, true} {
+		fastWiFi(t)
+		joinTimeout = time.Minute // never dropped to every band for not joining (fastWiFi puts it back)
+		p, c, saves := dualBandProvider(t)
+		// A different password keeps Dual from becoming the current network.
+		writeFile(t, c.wpaConf(), "ctrl_interface="+c.wpaCtrl()+"\nupdate_config=1\n\nnetwork={\n\tssid=\"Dual\"\n\tpsk=\"oldpass12\"\n"+
+			"\tscan_freq="+freqList(freqs24)+"\n\tkey_mgmt=WPA-PSK\n\tpriority=5\n}\n")
+		p.setAllow5(allow5)
+		p.setEnabled(true)
+		p.start()
+		want := "\tfreq_list=" + freqList(freqs24) + "\n\tscan_freq=" + freqList(freqs24) + "\n"
+		if allow5 {
+			want = "\tpsk=\"oldpass12\"\n\tkey_mgmt="
+		}
+		waitWiFi(t, p, "put right", func(wifiStatus) bool {
+			b, _ := os.ReadFile(c.wpaConf())
+			return strings.Contains(string(b), want) && saves() == 1
+		})
+		time.Sleep(10 * wifiEvery) // reviews that would save again
+		if n := saves(); n != 1 {
+			b, _ := os.ReadFile(c.wpaConf())
+			t.Fatalf("allow5 %v: %d saves\n%s", allow5, n, b)
+		}
+		p.stop()
+	}
 }
 
 // mgu-wpa: the same band on wlan1, through freq_list and scan_freq lines
-// SAVE_CONFIG writes; a supplicant that refuses them joins on every band.
+// SAVE_CONFIG writes (wpa/wpa-mgu-save-freq-list.patch), which keep it on
+// 2.4 GHz after the supplicant starts again, with no other save; a
+// supplicant that refuses them joins on every band.
 func TestWiFiBandMGU(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		fastWiFi(t)
-		scan := filepath.Join(t.TempDir(), "scan")
-		writeScan(t, scan, "aa:aa:aa:aa:aa:02\t5745\t-45\t[WPA2-PSK-CCMP][ESS]\tDual\tduallpass",
-			"aa:aa:aa:aa:aa:01\t2462\t-60\t[WPA2-PSK-CCMP][ESS]\tDual\tduallpass")
-		p, c, _ := testProvider(t, scan)
+		p, c, saves := dualBandProvider(t)
 		if refuse {
 			t.Setenv(fakeNoFreqEnv, "1")
 		}
@@ -244,6 +324,20 @@ func TestWiFiBandMGU(t *testing.T) {
 			t.Fatalf("on 2.4 GHz: %+v\n%s", st, b)
 		case refuse && (st.Freq != 5745 || strings.Contains(string(b), "freq_list")):
 			t.Fatalf("refused: %+v\n%s", st, b)
+		}
+		if !refuse {
+			before := saves()
+			p.reqMu.Lock()
+			p.mgu.stop()
+			p.reqMu.Unlock()
+			// a status from ticks of the supplicant started again
+			st := waitWiFi(t, p, "joined again after a restart", func(st wifiStatus) bool {
+				return st.Link == "connected" && st.SSID == "Dual" && p.mgu.upFor() > 5*wifiEvery
+			})
+			time.Sleep(10 * wifiEvery) // ticks that would save again
+			if st.Freq != 2462 || !p.mgu.limited()["Dual"] || saves() != before {
+				t.Fatalf("after a restart: %+v, limited %v, %d saves", st, p.mgu.limited(), saves()-before)
+			}
 		}
 		p.stop()
 	}

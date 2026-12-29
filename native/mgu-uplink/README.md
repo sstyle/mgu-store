@@ -10,15 +10,30 @@ the configured uids through it:
 | What | Where |
 |---|---|
 | Address | on `vethuplink`, without a prefix route in the main table |
-| Routes | table 110: the lease's subnet and a default via its router; `unreachable default` while offline |
-| Rules | pref 1100 `uidrange U lookup main suppress_prefixlength 0` (car networks), 1101 `uidrange U lookup 110`, 1102 `from <lease address> lookup 110` |
-| Firewall | `table inet mgu_uplink`: only the allowed uids leave through `vethuplink` (and the Wi-Fi interface while Wi-Fi is on), nothing connects in, nothing is forwarded; plus one `oifname "<interface>" accept comment "mgu-uplink"` per interface at the top of the unit's `ip filter output` chain |
+| Routes | table 110: the lease's subnet and a default via its router, MTU 1280 (the link's when smaller); `unreachable default` while offline |
+| Rules | pref 1100 `from <lease address> lookup 110` and per-uid DNS rules, 1101 `uidrange U lookup main suppress_prefixlength 0` (car networks), 1102 `uidrange U lookup 110` |
+| Firewall | `table inet mgu_uplink`: only the allowed uids leave through `vethuplink` (and the Wi-Fi interface while Wi-Fi is on), nothing connects in but the lease's router to port 8470 of the lease address (mgu-updater's phone page: on a phone's hotspot or USB tethering the router is the phone), nothing is forwarded; plus one `oifname "<interface>" accept comment "mgu-uplink"` per interface at the top of the unit's `ip filter output` chain |
 | Lease for apps | `/var/opt/public/oap/oap_<uid>/data/uplink.json` per allowed app, `/run/mgu-uplink/lease.json` for everyone: `{interface, ip, prefix, router, dns[], leaseSeconds, updated}`, present only while online; an app's file is rewritten when the lease changes, so its `updated` is when it last changed |
 | Device state | `/run/mgu-uplink/status.json`, below |
 
 The unit's default route, main table and resolver are not touched. The unit's
 resolver does not reach the internet: allowed processes resolve names through
 the lease's `dns` servers. While the uplink is down they get `EHOSTUNREACH`.
+
+The default uses the DNS servers supplied by the current network. Settings →
+DNS in the Store or on the phone page can select one IPv4 resolver for all
+uplink apps and connections. Network restores the current DHCP servers even
+when internet access has failed. The unit's system resolver stays untouched.
+
+When diagnostics and the uplink share a subnet, sockets bound to the lease
+address use the uplink. On kernels with port-specific routing, unbound TCP
+and UDP queries to port 53 of the lease's IPv4 DNS servers also take the
+uplink for allowed uids. Other ports at the same address keep the car route.
+
+On kernels without protocol and port selectors, the lease includes an
+optional `dnsSource` (the lease's IPv4 address). Clients such as the updater
+bind their DNS sockets to it. Unbound queries on these kernels follow the
+car route when the networks overlap.
 
 A stop removes everything above and leaves the unit as before the start.
 `mgu-uplink clean` does the same removal by hand while the service is stopped;
@@ -107,11 +122,57 @@ car's own Wi-Fi, hotspot and wireless CarPlay, stay as they are.
 The radio is `wlan1` on iDrive 7 and iDrive 8, joined by our own
 wpa_supplicant (`mgu-wpa`, beside `mgu-uplink`: upstream 2.10 with
 [`wpa/wpa-mgu-sme-connect.patch`](wpa/wpa-mgu-sme-connect.patch), which
-the unit's driver needs). The uplink takes `wlan1` only while the car does
+the unit's driver needs, and
+[`wpa/wpa-mgu-save-freq-list.patch`](wpa/wpa-mgu-save-freq-list.patch),
+which saves a network's 2.4 GHz-only `freq_list` in `wpa.conf`). The uplink takes `wlan1` only while the car does
 not use it (as an access point, for P2P, or through its own supplicant or
 connman), and gives it back when the car starts using it; Wi-Fi is then
 `unavailable`, with the reason. After 5 failures in a row to start, Wi-Fi
-is `failed` until it is switched on again or the service restarts.
+is `failed` until it is switched on again, the unit wakes from sleep or the
+service restarts; `wlan1` lost under our wpa_supplicant (the car blocking
+the radio, the driver reloaded) is taken again after the same waits but
+never counts as the last failure. A wpa_supplicant that stops answering on
+its control socket is started again. After the unit wakes from sleep, a
+wpa_supplicant that is only searching scans once.
+
+On NXP units an up station keeps the `moal` driver in use even while
+disconnected. Sleep handling starts at the first boot with the service
+in the recovery manager's list. Before `sleep.target`, `mgu-uplink-sleep.service` asks the
+uplink to release its station. It waits up to half a second for a reply.
+Its runtime directory keeps the uplink from taking the station again
+until the unit finishes its sleep scripts, including the driver reload.
+The Wi-Fi setting and saved networks stay in place.
+
+While the unit starts, a radio the car also uses (the car's `wlan0` below,
+or `wlan1` on the same radio as an interface of the car's that is not
+switched down) is taken once the car has set its own Wi-Fi up there: one
+of its P2P groups (its hotspot, wireless CarPlay or Android Auto; no phone
+needs to be connected) is on the radio, or systemd's start-up is over.
+Until then Wi-Fi is `unavailable` ("waiting for the car's Wi-Fi to start").
+A check that fails, or a unit up for 4 minutes, holds nothing back, and a
+radio of its own is taken at once.
+
+Each time the car powers its Wi-Fi on (at start-up, and after it was
+switched off, as around sleep), the car's devicemanager has connman power
+both Wi-Fi and P2P, and switches the car's Wi-Fi off when either fails.
+connman gives P2P 5 seconds to bring its groups up; groups that come later
+leave it unable to power P2P again until the unit restarts. So a radio the
+car also uses is taken, and the car's supplicant gets our networks and
+scans, only once connman signals P2P powered (its `Powered` property is
+true from the start of the attempt). `Powered` true for 10 seconds counts
+too: the signal came before the uplink ran. After wake, even if the car
+kept `wlan0`, the uplink waits for P2P before scanning or starting a join.
+An existing connection stays up. During the wait, an unfinished join is
+cancelled and Wi-Fi without a connection shows `unavailable` ("waiting for
+the car's Wi-Fi to start"). The wait ends after 2 minutes, or at once when
+connman can't be asked (not on the bus, or an error); one too busy to
+answer is waited for.
+
+On NXP units, connman reports one Wi-Fi power state across the separate
+radios for `wfd0` and `wlan1`. During the first 15 seconds after uplink
+startup or wake, the uplink defers clearing its station's software block
+while the car's `wfd0` radio also has one. This gives the car time to
+power its own radio first. The uplink never clears the car's block.
 
 Saved networks are in `/var/opt/mgu-uplink/wifi/wpa.conf`, in a folder only
 root can read; a network is saved once it was joined with the password
@@ -127,19 +188,22 @@ iDrive 7 units with the Broadcom chip (`bcmdhd`) have no `wlan1`. On them
 the unit joins on the car's own `wlan0` through the car's wpa_supplicant
 (`wifi.backend` `car-supplicant`), while the car's hotspot and wireless
 CarPlay keep running. Our networks are added to the car's supplicant only
-while Wi-Fi is on and are never written to its configuration. Wi-Fi is
-`unavailable` while the car uses `wlan0` itself, or while the car's Wi-Fi
-is switched off. WPA2 personal and open networks; WPA3-only networks
-can't be joined.
+while Wi-Fi is on and are never written to its configuration. `wlan0`
+stays up or down as the car has it: the uplink turns only its IPv6 off,
+and puts that back. Wi-Fi is `unavailable` while the car uses `wlan0`
+itself, or while the car's Wi-Fi is switched off. When the car's
+supplicant starts again (a new unique bus name), our networks, gone with
+it, are added to the new one. WPA2 personal and open networks; WPA3-only
+networks can't be joined.
 
 The car's supplicant makes no scans of its own while the car's wireless
 CarPlay and Android Auto keep its radio busy, so while Wi-Fi is not joined
 the uplink has it scan for the saved networks: at once, then after 10 s,
 20 s, 40 s, 80 s and every 2 min, starting over when Wi-Fi is switched on,
-joined or left, when a wireless session starts or ends, and when the unit
-wakes from sleep. Each of these scans first covers the channels the saved
-networks were last joined on. A saved network that a scan finds, a
-`wifi-scan` request's too, is joined.
+joined or left, and when the unit wakes from sleep; the car's Wi-Fi
+coming into use or out of it (below) keeps the spacing. Each of these
+scans first covers the channels the saved networks were last joined on. A
+saved network that a scan finds, a `wifi-scan` request's too, is joined.
 
 #### The band
 
@@ -152,14 +216,30 @@ still joined there (`wifi.fiveOnly`), and one that does not join on
 2.4 GHz within 20 s is joined on either band. With Allow 5 GHz on, a
 network is joined on either band.
 
-#### During wireless CarPlay and Android Auto
+#### While the car's Wi-Fi is in use
 
-While wireless CarPlay or Android Auto is connected, the scans on `wlan0`
-for the saved networks cover only the band the phone is not on. While
-Wi-Fi is not joined and the phone's band is not known, and on `wlan1`, no
-scans are made on their own (`wifi.paused`: `carplay`, `android-auto`).
-A `wifi-scan` request and a `wifi-connect` still cover every channel, and
-a joined network stays joined.
+The car's Wi-Fi is in use while one of its P2P groups (its hotspot,
+wireless CarPlay or Android Auto) on the same radio as the Wi-Fi interface
+has received data in the last 30 s: a phone or another device is on it,
+joining it, or was a moment ago. Every scan on that radio takes time from
+the car's groups (on the Broadcom chip, also a scan of the other band:
+it switches its two cores between modes for it), so while Wi-Fi is not
+joined:
+
+- the supplicant makes no scans of its own (on `wlan0` our networks are
+  turned off in the car's supplicant; on `wlan1` our wpa_supplicant is
+  told to disconnect);
+- the search on `wlan0` (above) scans, off the groups' band, only the
+  channels the saved networks were last joined on and, with the groups on
+  5 GHz, 2.4 GHz channels 1, 6 and 11: one short scan at a time on its
+  usual spacing, never a whole band. With no such channel, or the groups'
+  band not known, it makes no scans (`wifi.paused`: `carplay`,
+  `android-auto` during a wireless session).
+
+A `wifi-scan` request and a `wifi-connect` still cover every channel, and a
+joined network stays joined. A group on another radio (its interface on
+another wiphy, `/sys/class/net/<if>/phy80211`) holds nothing back; one
+whose radio can't be read counts as on the same radio.
 
 ### status.json
 
@@ -171,7 +251,8 @@ the Store and the phone page:
   "state": "trust-needed", "error": "Tap Trust on the iPhone and enter its passcode" }
 ```
 
-with `uplink = auto`, also `wifi`, `usbPhone` (whether phones over USB are
+`pagePort` (8470) is the port the lease's router may open on the lease
+address, for mgu-updater's phone page. With `uplink = auto`, also `wifi`, `usbPhone` (whether phones over USB are
 taken), and `preferred` while a group is preferred:
 
 ```json
@@ -185,8 +266,8 @@ taken), and `preferred` while a group is preferred:
 | `wifi.link` | |
 |---|---|
 | `off` | Wi-Fi is switched off |
-| `unavailable` | no Wi-Fi interface, or the car uses it (`error` says which); left alone |
-| `failed` | `wlan1` or wpa_supplicant did not start (`error`); tried again later (`error` says when), after 5 failures in a row not until switched on again |
+| `unavailable` | no Wi-Fi interface, the car uses it, or the car's Wi-Fi is still starting (`error` says which); left alone |
+| `failed` | `wlan1` or wpa_supplicant did not start (`error`); tried again later (`error` says when), after 5 failures in a row not until switched on again or the unit wakes |
 | `idle`, `scanning`, `connecting` | not joined; `ssid` is the network being joined |
 | `connected` | joined `ssid`; the uplink uses another device, or waits for DHCP |
 | `online` | the uplink has a lease through it (`ip`) |
@@ -199,8 +280,15 @@ scan request or a switch-on, `signal` dBm, `backend` what joins (`mgu-wpa` or
 wireless session, `freq` the frequency (MHz) of the access
 point joined when known, `allow5ghz` the Allow 5 GHz setting and `fiveOnly`
 true while joined on 5 GHz, with Allow 5 GHz off, to a network not seen on
-2.4 GHz. `error` keeps a failed join ("could not join … (wrong password, or
-out of range)") until the next request.
+2.4 GHz. `error` keeps a failed join until the next request, with why it
+failed: `could not join … (wrong password)` (the 4-way handshake failed),
+`(association rejected, status N)` or `(authentication rejected, status N)`
+with the status code the head unit's Wi-Fi reported, `(association timed
+out)`, `(not found)` (the latest scan did not see the network) or `(timed
+out)` (seen, but not joined in time, with none of those). Through the
+car's wpa_supplicant (`car-supplicant`), which reports no authentication
+status and no association timeout, an authentication refused or an
+association timed out shows as `(timed out)` or as the association's status.
 
 | `state` | |
 |---|---|
@@ -209,7 +297,7 @@ out of range)") until the next request.
 | `trust-needed` | an iPhone waits for its owner to tap Trust and enter the passcode, or to unlock it; `error` says what to do |
 | `busy` | another driver or process holds the device, or the owner declined Trust on the iPhone (until it is plugged in again); it is left alone |
 | `online` | there is a lease |
-| `error` | setting the device up failed (`error`); it is tried again after 15 s |
+| `error` | setting the device up failed (`error`); it is tried again after 2 s, then after twice as long each time up to 15 s (an iPhone after 15 s) |
 
 `kind` is one of `usb`, `usbecm`, `wifi`, `rndis`, `ncm`, `iphone`,
 `netdev`; `name` is the device's manufacturer and product strings, for
@@ -224,6 +312,8 @@ updater only, which relays these; `status.json` shows the results.
 | Request | |
 |---|---|
 | `{"op": "prefer", "kind": "phone"}` | the group tried first (`wifi`, `usb`, `phone`; `""` for none); takes effect within 5 s |
+| `{"op": "dns-set", "server": "network"}` | restore DHCP DNS, also while offline |
+| `{"op": "dns-set", "server": "<IPv4>", "lease": "<updated>"}` | select a resolver tested on this lease |
 | `{"op": "wifi-enable", "on": true}` | Wi-Fi on or off; on also scans at once, as `wifi-scan` does |
 | `{"op": "wifi-5ghz", "on": true}` | Allow 5 GHz: joins on either band (The band, above) |
 | `{"op": "usb-phone", "on": false}` | phones over USB taken or left alone (Phones over USB switched off, above) |
@@ -243,7 +333,7 @@ replaced by every update. The unit's own settings go in
 replaces the shipped value, except `uids`, which adds to it), which updates keep.
 What the Store sets through requests goes in
 `/var/opt/mgu-uplink/mgu-uplink.settings.conf`, read after the local conf
-and kept by updates; only `preferred`, `wifi`, `wifi_5ghz` and `usb_phone`
+and kept by updates; only `preferred`, `wifi`, `wifi_5ghz`, `dns` and `usb_phone`
 are read from it.
 
 | Key | Value |
@@ -254,6 +344,7 @@ are read from it.
 | `preferred` | `wifi`, `usb` or `phone`, tried first; empty (shipped) for the order above; any other value is logged and ignored |
 | `wifi` | `on` or `off` (shipped) |
 | `wifi_5ghz` | `on`: Wi-Fi joins on either band; `off` (shipped): on 2.4 GHz only where a network is seen there |
+| `dns` | `network` (default) or one IPv4 address selected through the Store |
 | `usb_phone` | `on` (shipped): phones over USB are used; `off`: left alone |
 | `table`, `rule_pref` | routing table (110) and first rule priority (1100) |
 
@@ -265,7 +356,7 @@ on uninstall (deploy/README.md, "Internet for selected components"). An
 install or removal takes effect within seconds.
 
 `uplink`, `table` and the other keys take effect at the next service
-restart; `preferred`, `wifi`, `wifi_5ghz` and `usb_phone` set by a request take effect at once.
+restart; `dns`, `preferred`, `wifi`, `wifi_5ghz` and `usb_phone` set by a request take effect at once.
 
 ## Build, install, update
 
@@ -277,7 +368,7 @@ deploy/hu install mgu-uplink        # build and install over SSH (deploy/README.
 
 `build/target/mgu-wpa` is built with Docker (linux/amd64), in
 Ubuntu 18.04 ([`wpa/Dockerfile`](wpa/Dockerfile)), against the libraries the
-unit has: [`wpa/build.sh`](wpa/build.sh) applies the patch to upstream's
+unit has: [`wpa/build.sh`](wpa/build.sh) applies the patches to upstream's
 `wpa_supplicant-2.10.tar.gz` and builds with the options in
 [`wpa/config`](wpa/config) (nl80211, control socket, WPA2/WPA3 personal; no
 EAP, WPS, P2P or D-Bus), and [`wpa/check.sh`](wpa/check.sh) checks that it
@@ -297,7 +388,9 @@ Store's "Internet uplink" row. `mgu-uplink --version` prints its version.
 | `/var/opt/mgu-uplink/wifi/wpa.conf` | the saved Wi-Fi networks (folder 0700) |
 | `/var/opt/mgu-uplink/uids.d/`, `apps.d/` | per-component drop-ins (the deploy tool's) |
 | `/etc/systemd/system/mgu-uplink.service` | enabled for `multi-user.target` |
-| `/etc/recmgr-restartlist.conf` | `mgu-uplink` in `[Whitelist]` and `[WhitelistExitSuccess]` |
+| `/etc/systemd/system/mgu-uplink.target` | enabled for `sysinit.target` |
+| `/etc/systemd/system/mgu-uplink-sleep.service` | enabled for `sleep.target` |
+| `/etc/recmgr-restartlist.conf` | `mgu-uplink` and `mgu-uplink-sleep` in `[Whitelist]` and `[WhitelistExitSuccess]` |
 
 A first install starts the service at the next boot. An update restarts
 it once the head unit has loaded its restart-list entry (until then the

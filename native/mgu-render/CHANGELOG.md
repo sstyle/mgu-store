@@ -2,6 +2,106 @@
 
 ## Unreleased
 
+## 0.8.9
+
+- Keep the current gradient when an app sends an empty update and release pipe handles if input setup fails.
+
+## 0.8.8
+
+- On iDrive 8, adjusting the temperature keeps the Store and other foreground-tracked native layer apps visible. Opening Climate Control still hides them.
+
+## 0.8.7
+
+- Recover from interrupted display connections and failed frame reads. Release unused video buffers when the stream changes format.
+
+## 0.8.6
+
+- Reject a change in frame dimensions during replay. The test installer checks the head unit and the installed build before restoring the Store.
+
+## 0.8.5
+
+- iDrive 7: layer apps hide for a camera or video surface only while it has a picture, as on iDrive 8, not whenever it is visible. On a G05, `dasvideo` keeps surface 0x198 visible from boot with no picture, which left every layer app's page black.
+
+## 0.8.4
+
+- BMW's Notifications page has its black background when it opens over an app in the `wide-noback` or `wide-noback-tall` layout, instead of the app's picture.
+
+## 0.8.3
+
+- When several app folders have the same display ID, the renderer follows the registered install even if the app manager rewrites its entry in place or stores the user ID as text. The log distinguishes leftover folders from multiple registered owners.
+
+## 0.8.2
+
+- The renderer package includes its GPL-3.0-or-later license, the upstream MIT notice and directions to the matching source.
+
+## 0.8.1
+
+- On smaller iDrive 7 displays, the Store and other rendered apps fit BMW's page and touch follows the picture.
+
+## 0.8.0
+
+- In-page apps can start 12 rows higher on the full-screen page, right under BMW's title bar (`wide-noback-tall` layout, 1920×644), with BMW's Home tab over the box's top-left corner; the other layouts stay as they are.
+
+## 0.7.0
+
+- In-page apps can have the whole width of the screen under the title bar, with or without BMW's back arrow (`wide` and `wide-noback` layouts); every other app keeps its page as it is.
+
+## 0.6.34
+
+- On iDrive 8, apps can use the controller gate in Hmi8 and hold individual controls when the gate supports it.
+
+## 0.6.33
+
+- Up to 64 apps connected at once, so a head unit with many kit apps installed (each stays connected from its
+  start) still lets the Store and every other app connect.
+- Cached layers (LAYER) share 128 MiB among the apps not on screen, by the rules of the other shared room: the app
+  on screen gets room by freeing what apps seen least recently hold, and those connect again once shown. The app on
+  screen gets every layer it sends, past 128 MiB once no other app holds any. A layer the GPU refuses frees apps
+  ranked below, as fonts and pictures do.
+- A layer app that has not asked to show for 10 s gives up its buffers (w × h × 4 bytes each: about 5.5 MB at
+  1920x720, 8.8 MB at 2880x764), except the 4 hidden apps on screen most recently; display-bridge apps keep theirs.
+  Once it asks to show, its newest frame is drawn into new ones.
+- A client silent for 1 s has its emptied receive buffer cut back to 256 KiB.
+- Apps share a glyph atlas only when its pixels (their CRC-32) are the same too: two apps that give one id and size
+  to different glyphs each draw their own.
+
+## 0.6.32
+
+- An app on screen draws all its text, ramps and pictures whatever other apps hold and in whatever order they
+  started. Glyph atlases, ramp rows and images are shared by all apps; when the app on screen needs room, the apps
+  seen least recently have everything freed. Such an app keeps its last frame on screen and is disconnected once it is
+  on screen (every client then sends everything again): at once if it was freed in the background, otherwise when the
+  app that took its room is not on screen above it. Display-bridge apps included; their picture is never freed while
+  they are on screen. An app is refused only past its own limits.
+
+## 0.6.31
+
+- The native foreground gate runs on every head unit software: on vsomeip 3.1, and on vsomeip 2 from 2.10 on (the
+  oldest iDrive 7 software has 2.10 or 2.14; current software carries a vsomeip 2 layer over vsomeip 3), with the
+  libstdc++ of the oldest software (GCC 5), so the Node gate is gone: foreground_gate.js only starts the native
+  gate, for a renderer still running with a configuration that names it. A description without the HMI's notify
+  event still reports the app in front, and a gate that cannot run on the unit counts as unavailable, so the apps
+  show their own screens.
+
+## 0.6.30
+
+- The foreground gate is a native program on the unit's vsomeip, in place of the Node one: it watches only the apps the HMI shows, reports the app in front sooner after the renderer starts, and takes about 12 MB of memory instead of 77 MB. Units without vsomeip 3.1's libvsomeip3, or where the native gate cannot run (an older libstdc++), keep the Node gate.
+- Decodes PNG pictures and inflates compressed glyph atlases itself for apps that send them that way (X_PNG,
+  X_ATLAS_Z; X_READY caps 512), so an app's first screens show their icons and text without decoding them in
+  JavaScript. Apps that send pixels keep working as they are.
+
+## 0.6.29
+
+- Keeps the renderer service stable on the head unit across restarts and Store navigation.
+
+## 0.6.28
+
+- Uses less GPU, video memory (especially for Chinese, Japanese and Korean fonts), and idle CPU, and installs a smaller binary.
+
+## 0.6.27
+
+- Uses less memory and idle CPU while keeping text, images and embedded screens responsive, allocating fallback buffers and font pages only as needed. Reclaims gradient and font resources cleanly when apps close.
+
 ## 0.6.26
 
 - A frame that repeats the one on screen, with nothing it draws changed since, is not drawn and shown again; the app still gets its next tick. The app client's `alive()` tells mgu-render an app is running without sending a frame.

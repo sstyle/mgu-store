@@ -68,19 +68,29 @@ type carSupplicant struct {
 	conf  string // the saved networks
 	ctrl  string // wpa.conf's ctrl_interface, for the mgu-wpa backend
 
-	mu       sync.Mutex
-	bus      *dbusConn
-	path     objPath // the interface object; "" until ensure
-	at       time.Time
-	ours     map[objPath]string // our networks in the car's supplicant: SSID
-	pending  *savedNet          // join's network until joined or reload
-	setAside bool
-	quiet    bool   // our networks are off (hold)
-	scanFreq string // the scan_freq our saved networks get (hold), "" none
-	freqOn   map[objPath]string
-	noFreq   bool             // the supplicant refused a scan_freq: hold turns ours off instead
-	lim      map[objPath]bool // ours on 2.4 GHz only (freq_list)
-	noLimit  bool             // the supplicant refused a freq_list: ours on every band
+	mu        sync.Mutex
+	bus       *dbusConn
+	subPath   objPath // the interface bus is subscribed to (connect), "" none
+	path      objPath // the interface object; "" until ensure
+	owner     string  // the supplicant's unique bus name when ensure added ours, "" not known
+	restarted bool    // checkOwner found it started again: status reports the interface lost once
+	at        time.Time
+	ours      map[objPath]string // our networks in the car's supplicant: SSID
+	pending   *savedNet          // join's network until joined or reload
+	joinCode  int32              // the AssocStatusCode of the last association refused since the join started, 0 none
+	joinKeys  bool               // the join reached its 4-way handshake
+	setAside  bool
+	quiet     bool   // our networks are off (hold)
+	partial   bool   // a failed Set may have left only some networks enabled
+	scanFreq  string // the scan_freq our saved networks get (hold), "" none
+	freqOn    map[objPath]string
+	noFreq    bool             // the supplicant refused a scan_freq: hold turns ours off instead
+	lim       map[objPath]bool // ours on 2.4 GHz only (freq_list)
+	noLimit   bool             // the supplicant refused a freq_list: ours on every band
+	confCache wpaConfCache
+	inTick    bool
+	tickProps map[string]any
+	tickBSS   map[objPath]map[string]any
 }
 
 func newCarSupplicant(iface, conf, ctrl string) *carSupplicant {
@@ -89,22 +99,134 @@ func newCarSupplicant(iface, conf, ctrl string) *carSupplicant {
 
 func (s *carSupplicant) name() string { return backendCar }
 
+func (s *carSupplicant) beginTick() func() {
+	s.mu.Lock()
+	s.inTick = true
+	s.clearTick()
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		s.inTick = false
+		s.clearTick()
+		s.mu.Unlock()
+	}
+}
+
+// clearTick drops cached D-Bus properties after a state-changing call. With s.mu held.
+func (s *carSupplicant) clearTick() {
+	s.tickProps = nil
+	s.tickBSS = nil
+}
+
+// ifaceProps returns Interface properties, reusing the tick's snapshot when active. With s.mu held.
+func (s *carSupplicant) ifaceProps() (map[string]any, error) {
+	if s.inTick && s.tickProps != nil {
+		return s.tickProps, nil
+	}
+	m, err := s.getAll(s.path, wpaDBusIface)
+	if err == nil && s.inTick {
+		s.tickProps = m
+	}
+	return m, err
+}
+
+// bssProps returns BSS properties, reusing the tick's snapshot when active. With s.mu held.
+func (s *carSupplicant) bssProps(b objPath) (map[string]any, error) {
+	if s.inTick && s.tickBSS != nil {
+		if bm, ok := s.tickBSS[b]; ok {
+			if bm == nil {
+				return nil, errors.New("D-Bus: BSS unavailable this tick")
+			}
+			return bm, nil
+		}
+	}
+	bm, err := s.getAll(b, wpaDBusBSS)
+	if s.inTick {
+		if s.tickBSS == nil {
+			s.tickBSS = map[objPath]map[string]any{}
+		}
+		s.tickBSS[b] = bm
+	}
+	return bm, err
+}
+
 // call is one method call on the car's supplicant, over a connection kept
-// between calls and opened again after an error. With s.mu held.
+// between calls and opened again after an error. Once ensure knows the
+// supplicant's unique bus name, calls go to that one process: a supplicant
+// started again since gets none of them (they fail), whatever object paths
+// it reuses. With s.mu held.
 func (s *carSupplicant) call(path objPath, iface, member, sig string, args ...any) ([]any, error) {
+	if err := s.connect(); err != nil {
+		return nil, err
+	}
+	dest := wpaDBus
+	if s.owner != "" {
+		dest = s.owner
+	}
+	r, err := s.bus.call(dest, path, iface, member, sig, args...)
+	if err != nil && dbusErrorName(err) == "" {
+		s.closeBus()
+	}
+	return r, err
+}
+
+// connect opens the connection to the bus unless one is open and, while
+// ensure has our interface, subscribes it to that interface's property
+// changes (onSignal): only then, so that a connection that sits unread
+// (Wi-Fi switched off while the car used the interface) gets none. A bus
+// that refuses the subscription leaves the connection without them:
+// failures then name no reason of the supplicant's, and nothing else
+// changes. With s.mu held.
+func (s *carSupplicant) connect() error {
 	if s.bus == nil {
 		b, err := dialBus(dbusTimeout)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		s.bus = b
+		b.signal = s.onSignal
+		s.bus, s.subPath = b, ""
 	}
-	r, err := s.bus.call(wpaDBus, path, iface, member, sig, args...)
-	if err != nil && dbusErrorName(err) == "" {
+	if s.path == "" || s.subPath == s.path {
+		return nil
+	}
+	rule := "type='signal',sender='" + wpaDBus + "',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='" +
+		string(s.path) + "',arg0='" + wpaDBusIface + "'"
+	if _, err := s.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule); err != nil {
+		if dbusErrorName(err) == "" {
+			s.closeBus()
+			return err
+		}
+		logf("wifi: no property changes from the car's wpa_supplicant: %v", err)
+	}
+	s.subPath = s.path
+	return nil
+}
+
+// closeBus ends the connection to the bus, and its subscription with it.
+// With s.mu held.
+func (s *carSupplicant) closeBus() {
+	if s.bus != nil {
 		s.bus.close()
 		s.bus = nil
 	}
-	return r, err
+}
+
+// onSignal keeps, from our interface's property changes, what failure
+// needs: the join reaching its 4-way handshake, and the status code of an
+// association refused (the supplicant signals AssocStatusCode at each
+// refusal, the same code again included). With s.mu held (connect's
+// connection, during any call on it).
+func (s *carSupplicant) onSignal(m dbusMsg) {
+	if m.member != "PropertiesChanged" || m.path != s.path || len(m.body) < 2 {
+		return
+	}
+	changed, _ := m.body[1].(map[string]any)
+	if st, ok := prop[string](changed, "State"); ok && st == "4way_handshake" {
+		s.joinKeys = true
+	}
+	if code, ok := prop[int32](changed, "AssocStatusCode"); ok && code != 0 {
+		s.joinCode = code
+	}
 }
 
 func (s *carSupplicant) getAll(path objPath, iface string) (map[string]any, error) {
@@ -193,15 +315,12 @@ func (s *carSupplicant) tagged(n objPath) bool {
 func (s *carSupplicant) carUse() (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.checkOwner()
 	p, err := s.ifacePath()
-	switch dbusErrorName(err) {
-	case "":
-		if err != nil {
-			return fmt.Sprintf("can't ask the car's wpa_supplicant about %s: %v", s.iface, err), false
-		}
-	case wpaDBus + ".InterfaceUnknown":
+	if dbusErrorName(err) == wpaDBus+".InterfaceUnknown" {
 		return carWiFiOff, true
-	default:
+	}
+	if err != nil {
 		return fmt.Sprintf("can't ask the car's wpa_supplicant about %s: %v", s.iface, err), false
 	}
 	m, err := s.getAll(p, wpaDBusIface)
@@ -220,35 +339,73 @@ func (s *carSupplicant) carUse() (string, bool) {
 }
 
 // ensure finds the interface, removes our networks a killed run left in
-// the car's supplicant and adds the saved ones.
+// the car's supplicant and adds the saved ones. After checkOwner found the
+// supplicant started again it adds nothing: status first reports the
+// interface lost, so the car's use of it is looked at before ours go in.
 func (s *carSupplicant) ensure(string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path != "" {
+	if s.path != "" || s.restarted {
 		return nil
 	}
-	p, err := s.ifacePath()
+	p, err := s.removeTagged()
 	if err != nil {
-		return fmt.Errorf("the car's wpa_supplicant: %v", err)
-	}
-	m, err := s.getAll(p, wpaDBusIface)
-	if err != nil {
+		s.owner = ""
 		return fmt.Errorf("the car's wpa_supplicant: %v", err)
 	}
 	s.path, s.at, s.ours, s.freqOn, s.lim, s.pending = p, time.Now(), map[objPath]string{}, map[objPath]string{}, map[objPath]bool{}, nil
-	s.noFreq, s.noLimit = false, false
-	for _, n := range paths(m, "Networks") {
-		if s.tagged(n) {
-			s.call(p, wpaDBusIface, "RemoveNetwork", "o", n)
-		}
-	}
+	s.noFreq, s.noLimit, s.partial = false, false, false
 	if err := s.addSaved(); err != nil {
 		s.dropOurs()
-		s.path = ""
+		s.path, s.at, s.owner = "", time.Time{}, ""
+		s.closeBus()
 		return err
 	}
 	logf("wifi: using the car's wpa_supplicant on %s", s.iface)
 	return nil
+}
+
+// nameOwner is the unique bus name of the car's supplicant. With s.mu held.
+func (s *carSupplicant) nameOwner() (string, error) {
+	if err := s.connect(); err != nil {
+		return "", err
+	}
+	r, err := s.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", "s", wpaDBus)
+	if err != nil {
+		if dbusErrorName(err) == "" {
+			s.closeBus()
+		}
+		return "", err
+	}
+	if len(r) == 0 {
+		return "", errors.New("GetNameOwner: no reply value")
+	}
+	name, _ := r[0].(string)
+	if !strings.HasPrefix(name, ":") {
+		return "", errors.New("GetNameOwner: no unique name")
+	}
+	return name, nil
+}
+
+// checkOwner looks whether the car's supplicant started again since ensure
+// added our networks (another unique bus name). The new one has none of
+// ours, and its object paths may name its own networks, so everything
+// known of the old one is dropped, never sent to the new one; status then
+// reports the interface lost once (the provider looks at the car's use and
+// takes the interface again, adding ours anew). A check that fails changes
+// nothing. With s.mu held.
+func (s *carSupplicant) checkOwner() {
+	if s.path == "" {
+		return
+	}
+	owner, err := s.nameOwner()
+	if err == nil && owner != s.owner {
+		logf("wifi: the car's wpa_supplicant started again (%s, was %s): our networks went with it", owner, s.owner)
+		s.path, s.owner, s.pending, s.restarted = "", "", nil, true
+		s.closeBus()
+		s.ours, s.freqOn, s.lim = map[objPath]string{}, map[objPath]string{}, map[objPath]bool{}
+		s.clearTick()
+	}
 }
 
 // addSaved adds every saved network, enabled, with the scan_freq hold
@@ -327,8 +484,8 @@ func (s *carSupplicant) add(n savedNet, enabled, asked bool) (objPath, error) {
 	return p, nil
 }
 
-// wantScan is the scan_freq a network of ours gets: hold's during a
-// wireless session, else the 2.4 GHz channels for one on 2.4 GHz only.
+// wantScan is the scan_freq a network of ours gets: hold's while the car's
+// Wi-Fi is in use, else the 2.4 GHz channels for one on 2.4 GHz only.
 // With s.mu held.
 func (s *carSupplicant) wantScan(limit bool) string {
 	switch {
@@ -340,13 +497,26 @@ func (s *carSupplicant) wantScan(limit bool) string {
 	return ""
 }
 
+// removeOurs drops one network and its scan settings. With s.mu held.
+func (s *carSupplicant) removeOurs(p objPath) {
+	s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", p)
+	delete(s.ours, p)
+	delete(s.freqOn, p)
+	delete(s.lim, p)
+}
+
+func (s *carSupplicant) dropSSID(ssid string) {
+	for p, name := range s.ours {
+		if name == ssid {
+			s.removeOurs(p)
+		}
+	}
+}
+
 // dropOurs removes our networks from the car's supplicant. With s.mu held.
 func (s *carSupplicant) dropOurs() {
 	for n := range s.ours {
-		s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", n)
-		delete(s.ours, n)
-		delete(s.freqOn, n)
-		delete(s.lim, n)
+		s.removeOurs(n)
 	}
 }
 
@@ -355,25 +525,24 @@ func (s *carSupplicant) dropOurs() {
 func (s *carSupplicant) stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" {
-		return
-	}
-	cur := objPath("")
-	if m, err := s.getAll(s.path, wpaDBusIface); err == nil {
-		cur, _ = prop[objPath](m, "CurrentNetwork")
-	}
-	_, onOurs := s.ours[cur]
-	s.dropOurs()
-	// a network the car added stays free to join
-	if car, err := s.carNetwork(); onOurs && !car && err == nil {
-		s.call(s.path, wpaDBusIface, "Disconnect", "")
+	s.checkOwner()
+	if s.path != "" {
+		cur := objPath("")
+		if m, err := s.getAll(s.path, wpaDBusIface); err == nil {
+			cur, _ = prop[objPath](m, "CurrentNetwork")
+		}
+		_, onOurs := s.ours[cur]
+		s.dropOurs()
+		// a network the car added stays free to join
+		if car, err := s.carNetwork(); onOurs && !car && err == nil {
+			s.call(s.path, wpaDBusIface, "Disconnect", "")
+		}
+		logf("wifi: removed our networks from the car's wpa_supplicant on %s", s.iface)
 	}
 	s.path, s.pending, s.quiet, s.scanFreq = "", nil, false, ""
-	if s.bus != nil {
-		s.bus.close()
-		s.bus = nil
-	}
-	logf("wifi: removed our networks from the car's wpa_supplicant on %s", s.iface)
+	s.owner, s.at, s.restarted = "", time.Time{}, false
+	s.clearTick()
+	s.closeBus()
 }
 
 func (s *carSupplicant) isRunning() bool {
@@ -384,10 +553,13 @@ func (s *carSupplicant) isRunning() bool {
 
 func (s *carSupplicant) ready() bool { return s.isRunning() }
 
+// upFor is how long since ensure last added our networks to the car's
+// supplicant; a supplicant found started again keeps it until stop or the
+// next ensure.
 func (s *carSupplicant) upFor() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" {
+	if s.at.IsZero() {
 		return 0
 	}
 	return time.Since(s.at)
@@ -406,10 +578,17 @@ func (s *carSupplicant) takeSetAside() bool {
 func (s *carSupplicant) status() map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.inTick || s.tickProps == nil {
+		s.checkOwner()
+	}
 	if s.path == "" {
+		if s.restarted {
+			s.restarted = false
+			return map[string]string{"wpa_state": "INTERFACE_DISABLED"}
+		}
 		return map[string]string{}
 	}
-	m, err := s.getAll(s.path, wpaDBusIface)
+	m, err := s.ifaceProps()
 	if err != nil {
 		if dbusErrorName(err) == "org.freedesktop.DBus.Error.UnknownObject" ||
 			dbusErrorName(err) == "org.freedesktop.DBus.Error.UnknownMethod" {
@@ -427,47 +606,32 @@ func (s *carSupplicant) status() map[string]string {
 	return out
 }
 
-func (s *carSupplicant) signal() (int, bool) {
+// currentBSS returns a read-only snapshot, or nil if unavailable.
+func (s *carSupplicant) currentBSS() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.path == "" {
-		return 0, false
+		return nil
 	}
-	m, err := s.getAll(s.path, wpaDBusIface)
-	if err != nil {
-		return 0, false
-	}
+	m, _ := s.ifaceProps()
 	bss, _ := prop[objPath](m, "CurrentBSS")
 	if bss == "" || bss == "/" {
-		return 0, false
+		return nil
 	}
-	bm, err := s.getAll(bss, wpaDBusBSS)
-	if err != nil {
-		return 0, false
-	}
-	sig, ok := prop[int16](bm, "Signal")
+	bm, _ := s.bssProps(bss)
+	return bm
+}
+
+func (s *carSupplicant) signal() (int, bool) {
+	sig, ok := prop[int16](s.currentBSS(), "Signal")
 	return int(sig), ok
 }
 
 // freq is the frequency (MHz) of the access point the interface is on, 0
-// none or not known: CurrentBSS, then that BSS's Frequency, each one
-// property read with the call's timeout.
+// none or not known: CurrentBSS and its Frequency from cached interface/BSS
+// properties when available.
 func (s *carSupplicant) freq() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.path == "" {
-		return 0
-	}
-	v, err := s.getProp(s.path, wpaDBusIface, "CurrentBSS")
-	bss, _ := v.(objPath)
-	if err != nil || bss == "" || bss == "/" {
-		return 0
-	}
-	v, err = s.getProp(bss, wpaDBusBSS, "Frequency")
-	f, _ := v.(uint16)
-	if err != nil {
-		return 0
-	}
+	f, _ := prop[uint16](s.currentBSS(), "Frequency")
 	return int(f)
 }
 
@@ -503,6 +667,7 @@ func (s *carSupplicant) scanFor(freqs []int, directed bool) error {
 		args = append(args, dbusProp{"Channels", dbusVariant{"a(uu)", ch}})
 	}
 	_, err := s.call(s.path, wpaDBusIface, "Scan", "a{sv}", args)
+	s.clearTick()
 	// rejected: it is scanning anyway
 	if err != nil && dbusErrorName(err) != wpaDBusIface+".ScanError" {
 		return fmt.Errorf("scan: %v", err)
@@ -519,14 +684,14 @@ func (s *carSupplicant) seen(age time.Duration) (string, bool) {
 	if s.path == "" {
 		return "", false
 	}
-	m, err := s.getAll(s.path, wpaDBusIface)
+	m, err := s.ifaceProps()
 	if err != nil {
 		return "", false
 	}
 	scanning, _ := prop[bool](m, "Scanning")
 	have := map[string]bool{}
 	for _, b := range paths(m, "BSSs") {
-		bm, err := s.getAll(b, wpaDBusBSS)
+		bm, err := s.bssProps(b)
 		if err != nil {
 			continue
 		}
@@ -550,6 +715,22 @@ func (s *carSupplicant) seen(age time.Duration) (string, bool) {
 	return "", scanning
 }
 
+// SelectNetwork would switch off a network the car just added, so
+// check the live list even within a tick. With s.mu held.
+func (s *carSupplicant) canSelect() error {
+	if s.path == "" {
+		return errors.New("the car's wpa_supplicant: not in use")
+	}
+	car, err := s.carNetwork()
+	if err != nil {
+		return err
+	}
+	if car {
+		return fmt.Errorf("the car has a network of its own on %s", s.iface)
+	}
+	return nil
+}
+
 // pick selects our network for the saved ssid, as join does but with the
 // network kept as it is (its scan_freq too), so that the supplicant joins
 // it from the scan just made. Nothing is saved: joined turns the other
@@ -557,15 +738,8 @@ func (s *carSupplicant) seen(age time.Duration) (string, bool) {
 func (s *carSupplicant) pick(ssid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" {
-		return errors.New("the car's wpa_supplicant: not in use")
-	}
-	// SelectNetwork would switch off a network the car just added
-	if car, err := s.carNetwork(); err != nil || car {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("the car has a network of its own on %s", s.iface)
+	if err := s.canSelect(); err != nil {
+		return err
 	}
 	for p, name := range s.ours {
 		if name != ssid {
@@ -574,6 +748,9 @@ func (s *carSupplicant) pick(ssid string) error {
 		if _, err := s.call(s.path, wpaDBusIface, "SelectNetwork", "o", p); err != nil {
 			return fmt.Errorf("the car's wpa_supplicant: SelectNetwork: %v", err)
 		}
+		// signals before its reply were of what the supplicant did before
+		s.joinCode, s.joinKeys = 0, false
+		s.clearTick()
 		s.pending = nil
 		return nil
 	}
@@ -592,24 +769,21 @@ func (s *carSupplicant) saved() map[string]int {
 	return m
 }
 
-// networks is the supplicant's newest scan, marked with the saved
-// networks, the saved names, and each name's bands in the scan.
+// networks returns the newest scan, saved names and all bands seen per name.
 func (s *carSupplicant) networks() ([]wifiNetwork, []string, map[string]int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	saved, _ := s.readSaved()
 	names := make([]string, 0, len(saved))
-	have := map[string]bool{}
 	for _, n := range saved {
 		names = append(names, n.ssid)
-		have[n.ssid] = true
 	}
 	sort.Strings(names)
 	var rows []wifiNetwork
 	if s.path != "" {
-		if m, err := s.getAll(s.path, wpaDBusIface); err == nil {
+		if m, err := s.ifaceProps(); err == nil {
 			for _, b := range paths(m, "BSSs") {
-				bm, err := s.getAll(b, wpaDBusBSS)
+				bm, err := s.bssProps(b)
 				if err != nil {
 					continue
 				}
@@ -621,11 +795,8 @@ func (s *carSupplicant) networks() ([]wifiNetwork, []string, map[string]int) {
 			}
 		}
 	}
-	nets := bestNetworks(rows)
-	for i := range nets {
-		nets[i].Saved = have[nets[i].SSID]
-	}
-	return nets, names, bandsOf(rows)
+	nets, bands := bestNetworksWithBands(rows)
+	return nets, names, bands
 }
 
 // limited is the saved networks joined on 2.4 GHz only.
@@ -711,15 +882,9 @@ func (s *carSupplicant) limitOff(nets []savedNet) error {
 func (s *carSupplicant) join(ssid, psk string, open, limit24 bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" {
-		return errors.New("the car's wpa_supplicant: not in use")
-	}
-	// SelectNetwork would switch off a network the car just added
-	if car, err := s.carNetwork(); err != nil || car {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("the car has a network of its own on %s", s.iface)
+	s.checkOwner() // a request between ticks: never an old network to a new supplicant
+	if err := s.canSelect(); err != nil {
+		return err
 	}
 	saved, err := s.readSaved()
 	if err != nil {
@@ -744,15 +909,13 @@ func (s *carSupplicant) join(ssid, psk string, open, limit24 bool) error {
 	}
 	// the newest choice first among the saved ones
 	n.priority = int(time.Now().Unix() / 60)
-	for p, name := range s.ours {
-		if name == ssid {
-			s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", p)
-			delete(s.ours, p)
-			delete(s.freqOn, p)
-			delete(s.lim, p)
-		}
+	s.dropSSID(ssid)
+	if err := s.selectNew(n); err != nil {
+		return err
 	}
-	return s.selectNew(n)
+	// signals before SelectNetwork's reply were of what the supplicant did before
+	s.joinCode, s.joinKeys = 0, false
+	return nil
 }
 
 // selectNew adds n for a join the owner asked for and selects it. With
@@ -765,6 +928,7 @@ func (s *carSupplicant) selectNew(n savedNet) error {
 	if _, err := s.call(s.path, wpaDBusIface, "SelectNetwork", "o", p); err != nil {
 		return fmt.Errorf("the car's wpa_supplicant: SelectNetwork: %v", err)
 	}
+	s.clearTick()
 	n.band24 = s.lim[p]
 	s.pending = &n
 	return nil
@@ -779,15 +943,24 @@ func (s *carSupplicant) widen() error {
 	}
 	n := *s.pending
 	n.band24 = false
-	for p, name := range s.ours {
-		if name == n.ssid {
-			s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", p)
-			delete(s.ours, p)
-			delete(s.freqOn, p)
-			delete(s.lim, p)
-		}
-	}
+	s.dropSSID(n.ssid)
 	return s.selectNew(n)
+}
+
+// failure is why the join under way has not joined, from the supplicant's
+// signals since it started (onSignal): a join that reached the 4-way
+// handshake without joining had its password refused (the supplicant's own
+// WRONG_KEY rule); else the status code of the association refused last.
+func (s *carSupplicant) failure() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.joinKeys:
+		return wrongPassword
+	case s.joinCode != 0:
+		return fmt.Sprintf("association rejected, status %d", s.joinCode)
+	}
+	return ""
 }
 
 // joined keeps what join set up: every network of ours on again, the
@@ -795,17 +968,13 @@ func (s *carSupplicant) widen() error {
 func (s *carSupplicant) joined() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for p := range s.ours {
-		if err := s.setEnabled(p); err != nil {
-			return err
-		}
+	if err := s.applyOff(false); err != nil {
+		return err
 	}
-	s.quiet = false
 	if s.pending == nil {
 		return nil
 	}
 	n := *s.pending
-	s.pending = nil
 	nets, err := s.readSaved()
 	if err != nil {
 		return err
@@ -816,31 +985,30 @@ func (s *carSupplicant) joined() error {
 			out = append(out, x)
 		}
 	}
-	return s.writeSaved(out)
-}
-
-func (s *carSupplicant) setEnabled(p objPath) error { return s.setNetEnabled(p, true) }
-
-func (s *carSupplicant) setNetEnabled(p objPath, on bool) error {
-	_, err := s.call(p, "org.freedesktop.DBus.Properties", "Set", "ssv", wpaDBusNet, "Enabled", dbusVariant{"b", on})
-	if err != nil {
-		return fmt.Errorf("the car's wpa_supplicant: set a network's Enabled: %v", err)
+	if err := s.writeSaved(out); err != nil {
+		return err
 	}
+	s.pending = nil
 	return nil
 }
 
 // hold limits the supplicant's own scans for our networks (wifi.go,
-// scanHold): their scan_freq (with every enabled network carrying one, the
-// supplicant's automatic scans keep to those channels; a scan request and
-// a join the owner asked for still cover them all), and off turns them off
-// (with none enabled the supplicant logs "No enabled networks - do not
-// scan" and goes inactive) or back on. Only ours, in the supplicant's
-// memory: the car's networks and its P2P groups are other objects. A
-// network of ours keeps an association while its scan_freq changes (WPA-PSK
-// keeps no PMKSA for the change to flush). A supplicant that refuses a
-// scan_freq has ours off instead while h.idle; one that refuses to clear it
-// has that network added again, unless it is joined (then on a later
-// call). Reports whether ours are off.
+// scanHold). While it only searches and the uplink is online on a device
+// that outranks Wi-Fi, or the car's Wi-Fi is in use, ours are off (with
+// none enabled the supplicant logs "No enabled networks - do not scan" and
+// goes inactive): the chip runs its two cores in RSDB Auto mode, switching
+// modes and moving interfaces between cores for a scan, so a scan of the
+// band the phone is not on still reaches the car's groups. While the car's
+// Wi-Fi is in use and ours are on (joined or joining), their scan_freq
+// keeps the supplicant's scans for them to the band the groups are not on
+// (with every enabled network carrying one, its automatic scans keep to
+// those channels; a scan request and a join the owner asked for still
+// cover them all). Only ours, in the supplicant's memory: the car's
+// networks and its P2P groups are other objects. A network of ours keeps an
+// association while its scan_freq changes (WPA-PSK keeps no PMKSA for the
+// change to flush). A supplicant that refuses a scan_freq is not asked
+// again; one that refuses to clear it has that network added again, unless
+// it is joined (then on a later call). Reports whether ours are off.
 func (s *carSupplicant) hold(h scanHold) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -848,7 +1016,7 @@ func (s *carSupplicant) hold(h scanHold) bool {
 		return false
 	}
 	want := ""
-	if h.session != "" && !s.noFreq {
+	if h.inUse && !s.noFreq {
 		if other := otherBand(h.band); other != nil {
 			want = freqList(append(slices.Clone(other), h.same...))
 		}
@@ -860,7 +1028,7 @@ func (s *carSupplicant) hold(h scanHold) bool {
 			for _, f := range h.same {
 				also += fmt.Sprintf(" and %d MHz", f)
 			}
-			logf("wifi: automatic scans on %s keep to %s%s during wireless %s", s.iface, bandName(7-h.band), also, projectionName(h.session))
+			logf("wifi: automatic scans on %s for a joined network keep to %s%s %s", s.iface, bandName(7-h.band), also, during(h.session))
 		} else {
 			logf("wifi: automatic scans on %s on every channel", s.iface)
 		}
@@ -876,7 +1044,7 @@ func (s *carSupplicant) hold(h scanHold) bool {
 			s.freqOn[p] = want
 			continue
 		case s.scanFreq != "":
-			logf("wifi: %v; no automatic scans instead during wireless %s", err, projectionName(h.session))
+			logf("wifi: %v; scans for a joined network on every channel %s", err, during(h.session))
 			s.noFreq, s.scanFreq = true, ""
 		case s.onNetwork(p):
 			continue // joined, or can't tell: on a later call
@@ -886,7 +1054,7 @@ func (s *carSupplicant) hold(h scanHold) bool {
 		}
 		break
 	}
-	off := h.idle && (h.other || h.session != "" && s.scanFreq == "")
+	off := h.idle && (h.other || h.inUse)
 	s.setOff(off)
 	return s.quiet
 }
@@ -906,10 +1074,7 @@ func (s *carSupplicant) onNetwork(p objPath) bool {
 // addSaved would. With s.mu held.
 func (s *carSupplicant) readd(p objPath) {
 	ssid := s.ours[p]
-	s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", p)
-	delete(s.ours, p)
-	delete(s.freqOn, p)
-	delete(s.lim, p)
+	s.removeOurs(p)
 	nets, _ := s.readSaved()
 	for _, n := range nets {
 		if n.ssid == ssid {
@@ -928,20 +1093,35 @@ func (s *carSupplicant) setNetProps(p objPath, props dbusProps) error {
 	return nil
 }
 
-// setOff turns our networks off or back on. A failed Set is tried again on
-// the next call. With s.mu held.
-func (s *carSupplicant) setOff(on bool) {
-	if s.quiet == on || on && len(s.ours) == 0 {
-		return
-	}
+// During P2P power-up leave the networks' channel settings alone.
+func (s *carSupplicant) pauseScans() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setOff(true)
+}
+
+// A failed Set must be retried even if the request reverses. With s.mu held.
+func (s *carSupplicant) applyOff(off bool) error {
 	for p := range s.ours {
-		if err := s.setNetEnabled(p, !on); err != nil {
-			logf("wifi: %v", err)
-			return
+		_, err := s.call(p, "org.freedesktop.DBus.Properties", "Set", "ssv", wpaDBusNet, "Enabled", dbusVariant{"b", !off})
+		if err != nil {
+			s.partial = true
+			return fmt.Errorf("the car's wpa_supplicant: set a network's Enabled: %v", err)
 		}
 	}
-	s.quiet = on
-	if on {
+	s.quiet, s.partial = off, false
+	return nil
+}
+
+func (s *carSupplicant) setOff(off bool) {
+	if s.quiet == off && !s.partial || off && len(s.ours) == 0 {
+		return
+	}
+	if err := s.applyOff(off); err != nil {
+		logf("wifi: %v", err)
+		return
+	}
+	if off {
 		logf("wifi: saved networks paused on %s: no automatic scans", s.iface)
 	} else {
 		logf("wifi: saved networks on again on %s", s.iface)
@@ -1008,7 +1188,9 @@ func (s *carSupplicant) getProp(path objPath, iface, name string) (any, error) {
 func (s *carSupplicant) reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.checkOwner()
 	s.pending = nil
+	s.clearTick()
 	if s.path == "" {
 		return nil
 	}
@@ -1019,6 +1201,7 @@ func (s *carSupplicant) reload() error {
 func (s *carSupplicant) forget(ssid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.checkOwner() // a request between ticks: never an old network to a new supplicant
 	nets, err := s.readSaved()
 	if err != nil {
 		return err
@@ -1032,38 +1215,69 @@ func (s *carSupplicant) forget(ssid string) error {
 	if len(out) == len(nets) {
 		return fmt.Errorf("%s is not saved", ssid)
 	}
-	for p, name := range s.ours {
-		if name == ssid {
-			s.call(s.path, wpaDBusIface, "RemoveNetwork", "o", p)
-			delete(s.ours, p)
-			delete(s.freqOn, p)
-			delete(s.lim, p)
-		}
-	}
+	s.dropSSID(ssid)
 	return s.writeSaved(out)
 }
 
 // ---- wpa.conf ----
 
-// readSaved reads the saved networks, highest priority first. A file it
-// can't read is set aside to wpa.conf.bad. With s.mu held.
-func (s *carSupplicant) readSaved() ([]savedNet, error) {
-	b, err := os.ReadFile(s.conf)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+// wpaConfCache caches parsed wpa.conf networks keyed by (mtime, size).
+type wpaConfCache struct {
+	have  bool
+	mtime time.Time
+	size  int64
+	nets  []savedNet
+}
+
+type wpaConfParseError struct{ err error }
+
+func (e wpaConfParseError) Error() string { return e.err.Error() }
+func (e wpaConfParseError) Unwrap() error { return e.err }
+
+func (c *wpaConfCache) invalidate() {
+	c.have = false
+	c.nets = nil
+}
+
+func (c *wpaConfCache) read(path string) ([]savedNet, error) {
+	fi, err := os.Stat(path)
 	if err != nil {
+		c.invalidate()
+		return nil, err
+	}
+	if c.have && fi.ModTime().Equal(c.mtime) && fi.Size() == c.size {
+		return slices.Clone(c.nets), nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		c.invalidate()
 		return nil, err
 	}
 	nets, err := parseWPAConf(b)
 	if err != nil {
+		c.invalidate()
+		return nil, wpaConfParseError{err}
+	}
+	c.have, c.mtime, c.size, c.nets = true, fi.ModTime(), fi.Size(), nets
+	return slices.Clone(nets), nil
+}
+
+// readSaved reads the saved networks, highest priority first. A file it
+// can't read is set aside to wpa.conf.bad. With s.mu held.
+func (s *carSupplicant) readSaved() ([]savedNet, error) {
+	nets, err := s.confCache.read(s.conf)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	var pe wpaConfParseError
+	if errors.As(err, &pe) {
 		if os.Rename(s.conf, s.conf+".bad") == nil {
-			logf("wifi: could not read %s (%v); moved to %s.bad", s.conf, err, s.conf)
+			logf("wifi: could not read %s (%v); moved to %s.bad", s.conf, pe.err, s.conf)
 			s.setAside = true
 		}
 		return nil, nil
 	}
-	return nets, nil
+	return nets, err
 }
 
 // writeSaved writes wpa.conf as wpa_supplicant's SAVE_CONFIG would, in a
@@ -1094,11 +1308,11 @@ func (s *carSupplicant) writeSaved(nets []savedNet) error {
 		}
 		fmt.Fprintf(&b, "\tpriority=%d\n}\n", n.priority)
 	}
-	tmp := s.conf + ".tmp"
-	if err := os.WriteFile(tmp, b.Bytes(), 0600); err != nil {
+	if err := writeFileDurable(s.conf, b.Bytes(), 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.conf)
+	s.confCache.invalidate()
+	return nil
 }
 
 // confString is a name as SAVE_CONFIG writes it: printable ASCII quoted,
@@ -1182,7 +1396,9 @@ func savedFrom(kv map[string]string) (savedNet, error) {
 	if err != nil || len(ssid) == 0 || len(ssid) > 32 {
 		return savedNet{}, errors.New("a network without a valid ssid")
 	}
-	n := savedNet{ssid: string(ssid), band24: only24(kv["freq_list"])}
+	// either line: an mgu-wpa without wpa-mgu-save-freq-list.patch saved
+	// the scan_freq only
+	n := savedNet{ssid: string(ssid), band24: only24(kv["freq_list"]) || only24(kv["scan_freq"])}
 	n.priority, _ = strconv.Atoi(kv["priority"])
 	switch psk := kv["psk"]; {
 	case strings.HasPrefix(psk, `"`):
@@ -1211,23 +1427,32 @@ func removeCarNetworks(iface string) {
 	s := newCarSupplicant(iface, "", "")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer func() {
-		if s.bus != nil {
-			s.bus.close()
-		}
-	}()
+	defer s.closeBus()
+	s.removeTagged()
+}
+
+// Pin every lookup and mutation to one process. A replacement can reuse
+// both the interface and network paths for the car's own networks.
+func (s *carSupplicant) removeTagged() (objPath, error) {
+	owner, err := s.nameOwner()
+	if err != nil {
+		return "", err
+	}
+	s.owner = owner
 	p, err := s.ifacePath()
 	if err != nil {
-		return
+		return "", err
 	}
 	m, err := s.getAll(p, wpaDBusIface)
 	if err != nil {
-		return
+		return "", err
 	}
 	for _, n := range paths(m, "Networks") {
 		if s.tagged(n) {
-			s.call(p, wpaDBusIface, "RemoveNetwork", "o", n)
-			logf("wifi: removed a network a previous run left in the car's wpa_supplicant")
+			if _, err := s.call(p, wpaDBusIface, "RemoveNetwork", "o", n); err == nil {
+				logf("wifi: removed a network a previous run left in the car's wpa_supplicant")
+			}
 		}
 	}
+	return p, nil
 }

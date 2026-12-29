@@ -61,7 +61,7 @@ with several link-local interfaces, to unplug the others or give `--host`.
 
 | Option | What it does |
 |---|---|
-| `--identity <key file>` | root's private SSH key |
+| `--identity <key file>` | root's private SSH key, instead of being asked for it |
 | `--host <address>`, `--port <n>` | reach the head unit there and skip the search (port 22; `--host` defaults to the hotspot's address) |
 | `--user <name>` | SSH user (default `root`) |
 | `--ssh-opt <option>` | an extra `ssh -o` option, e.g. `ConnectTimeout=30`; repeatable. Through a jump host give `--host` too: `--host <head unit> --ssh-opt ProxyJump=<jump host>` |
@@ -69,9 +69,44 @@ with several link-local interfaces, to unplug the others or give `--host`.
 The unit's host key is neither asked about nor kept: every car's hotspot
 has the same address, and a unit's key can change.
 
+**Root's key.** At a terminal, when the head unit refuses the keys ssh
+offers by itself, or `--identity` names no file, it asks for the SSH root
+tool ([idrive7-8-ssh-root](https://github.com/cauliflowermossgrape/idrive7-8-ssh-root))
+or root's key: Windows' file dialog, elsewhere a path dragged onto the
+terminal. A private key is used as it is; for a folder, or a file in one,
+it takes the key the tool saved for each car,
+`data/enrollments/<VIN>/id_rsa`, from that folder, the folders in it or
+the four above it, and signs in with the first the head unit accepts,
+printing its path for `--identity` next time. Nothing selected stops the
+run. Without a terminal, ssh's own failure stands.
+
 While a step takes longer than 30 s it prints a line about every 30 s.
 Stopped with Ctrl+C, it prints `stopped; run the same command again to
 finish`.
+
+**The run's log.** Every run writes what it prints, and how each step on the
+head unit ended, to a log of its own on the computer, named on its first
+line (`Log: <file>`): `%LOCALAPPDATA%\mgu-store\logs` on Windows,
+`~/.cache/mgu-store/logs` on macOS and Linux, the newest 20 kept. A run
+that fails ends with `Send this log when you report the problem: <file>`.
+
+**A head unit that stops answering.** A connection that gets no answer for
+about a minute ends. When that happens during `first-install`'s install,
+it waits up to 3 minutes for the head unit to answer again and says which
+it was: the head unit restarted, the install continues on the head unit by
+itself (running the same command again waits for it first), the install
+may not have finished, or the head unit still does not answer. Exit status 1 each
+time; running the same command again finishes the setup. Once the install
+has started on the head unit, it finishes by itself when the connection
+goes away.
+
+**An install already running.** When an earlier install (another
+`first-install`, or the Store's updater) is still running on the head
+unit, `first-install` waits for it before sending anything, saying so, for
+up to an hour, as long as the deploy tool itself waits.
+
+**Downloads** that fail for the network's or GitHub's sake, or get no data
+for 30 s, are tried again, three times in all.
 
 **Without Node.** The `installer` release of `robertnisipeanu/mgu-store`
 holds `mgu-install.js` built into standalone executables
@@ -88,13 +123,19 @@ curl -fsSL https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/depl
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) token --identity $HOME\.ssh\mgu_root_key --list
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) token --list
 ```
 
 ### first-install
 
 Before installing, the car is parked, on stable power (engine running or a
 charger connected), and stays awake until the command finishes.
+
+The installer accepts one first install at a time. Its waiting message
+reports the same running command. Before unpacking, it checks that
+`/var/opt` is mounted writable and has room for the kit, the expanded
+packages and working space. It removes its kit on exit. After a power
+cut the next first install also removes marked kits from earlier boots.
 
 It installs the newest `catalog` release of `robertnisipeanu/mgu-store`
 (release/README.md): the deploy tool, app-privacy, the updater, Python, the
@@ -147,26 +188,27 @@ nothing unless given `--yes` (exit 2). It ends with one line:
   `… Restart the head unit, then run uninstall again to finish.`
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.sh | sh -s -- uninstall --identity ~/.ssh/mgu_root_key
+curl -fsSL https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.sh | sh -s -- uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) uninstall --identity $HOME\.ssh\mgu_root_key
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) uninstall
 ```
 
 ### status
 
-Prints the deploy tool's report from the head unit: each tool and app,
+Shows the available space on `/var/opt` even without a deploy tool.
+The deploy tool's report includes each tool and app,
 each app's tile (`tile=provisioned`, `fallback` or `hidden`) and what waits
 for a restart. It changes nothing on the unit. Paste the output when asking
 for help:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.sh | sh -s -- status --identity ~/.ssh/mgu_root_key
+curl -fsSL https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.sh | sh -s -- status
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) status --identity $HOME\.ssh\mgu_root_key
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/robertnisipeanu/mgu-store/main/deploy/install.ps1))) status
 ```
 
 ### token
@@ -290,7 +332,9 @@ deploy/hu connect --arm-debug --keep-armed --hold 1800   # bootstrap only, see a
 ```
 mgu-deploy.sh check [--artifact <file>...]
 mgu-deploy.sh install [--artifact <file>...] [--skip-older] [--other-source] [--leave <id>...] [--keep-safe-mode] [--repair] [--yes]
-mgu-deploy.sh status [--read-only] [--json]   # --read-only: changes nothing
+mgu-deploy.sh install --older --artifact <file> [--keep-safe-mode] [--yes]   # an app older than the installed one
+mgu-deploy.sh install-batch --artifact <file>... [--needs <id>=<id>]... [--cancellable] [--keep-safe-mode] --yes
+mgu-deploy.sh status [--read-only] [--json [--no-journal]]   # --read-only: changes nothing
 mgu-deploy.sh relay [<id>...] [--keep-safe-mode] --yes   # a stale tool's files again, without its install step
 mgu-deploy.sh setup <id> --yes                # a tool laid again, its install step included
 mgu-deploy.sh uninstall <id> [--yes]          # refused while an installed component requires it
@@ -298,7 +342,7 @@ mgu-deploy.sh remove-all [--json] | remove-all --yes
 mgu-deploy.sh rollback <id> [--keep-safe-mode] [--yes]
 mgu-deploy.sh restore [name] [--yes]
 mgu-deploy.sh backups
-mgu-deploy.sh fallback <on|off|status|migrate> [--yes]
+mgu-deploy.sh fallback <on|off|status|relist|migrate> [--yes]
 mgu-deploy.sh updater-token                   # a token on stdin
 mgu-deploy.sh updater-token --list [--json] | --remove <id>
 mgu-deploy.sh updater-sources                 # sources.json on stdin
@@ -307,6 +351,7 @@ mgu-deploy.sh safe-mode [--json] | safe-mode off --yes
 mgu-deploy.sh appmanager [--json] | appmanager adopt [--yes]
 mgu-deploy.sh apply-pending                   # iDrive 8, at boot
 mgu-deploy.sh relist                          # iDrive 8, at boot
+mgu-deploy.sh recover-update                  # iDrive 7, at boot
 mgu-deploy.sh verify                          # at boot
 mgu-deploy.sh remove-unused                   # at boot
 ```
@@ -314,9 +359,101 @@ mgu-deploy.sh remove-unused                   # at boot
 `install` without `--artifact` takes every `*.tgz` and `*.mgu` in
 `./artifacts` beside the script. Tools install before apps, `app-privacy`
 first. `--other-source` (the updater's) installs a tool another source
-installed, deactivating the version it replaces first. Each artifact is its own transaction: when one fails, only its
+installed, deactivating the version it replaces first. An app older than
+the installed version is refused, but with `--older` (the updater's, when
+the app's source wants that version: native/mgu-updater/README.md,
+"Versions"), which installs it as `rollback` goes back: uninstalled, then
+installed from the artifact with its data carried over. Each artifact is its own transaction: when one fails, only its
 changes are undone, and the ones installed before it stay. One changing
 command runs at a time; another waits for it, up to an hour.
+
+### Several components in one run
+
+`install-batch` (the updater's) installs several artifacts in one run and
+gives each an outcome of its own: one that is refused or fails is put back
+alone, and the rest goes on. Tools go before apps, in the order given, so
+the caller names what others need before them. A deploy tool that has the
+command lists `install-batch` under `can` in `status --json`.
+
+- **Shared:** the start, the lock and the checks of the head unit; for
+  consecutive tools the window in which `/` is writable, the
+  `daemon-reload` and the 10 s in which every restarted service is watched.
+  app-privacy, a tool that needs another of them, the version that is
+  installed already, a tool an earlier run left cut short, and tools that
+  share a file have a window of their own. When a shared window fails, each of its tools
+  goes back and is installed again on its own.
+- **Each one's own:** its snapshot, hooks, `check`, records and rollback. A
+  rollback puts back the tool's own files and takes out only its own names
+  from the lists the tools share. Apps go to the app manager one at a time.
+- `--needs a=b`: `a` is begun only once `b` of the same run is installed.
+- `--cancellable`: each artifact has an empty file `<artifact>.queued`
+  beside it, which the run takes away as it begins that artifact. The caller
+  cancels one by taking the file away first.
+
+The run prints a line for each step, `@batch ` and a JSON object naming the
+artifact by its path:
+
+| Line | Meaning |
+|---|---|
+| `{"at": <file>, "phase": "install"\|"check"}` | it is under way |
+| `{"done": <file>}` | it is installed, on disk with its records |
+| `{"failed": <file>, "why": <reason>, "refused": <bool>}` | it is as before (a first install whose service is not healthy stays, as in `install`); `refused`: nothing of it was changed |
+| `{"cancelled": <file>}` | not begun: its `.queued` file was gone |
+| `{"later": <file>}` | not begun: what it needs failed, it found no room in RAM beside the others, or it is an app and the app manager did not finish one before it in time; for another run |
+
+It exits 1 when one failed. An artifact without an outcome when the run
+ends was not finished: the run was stopped, or failed before it began any.
+
+A run cut short (killed, or a power cut) leaves each component done or put
+back. An app is put back at the next start as after any update cut short.
+A tool is marked in `state.json` while it changes and while it goes back;
+the next install or removal puts it back, and so does the check at the next
+start (`mgu-deploy-verify.service`). That can itself be cut or fail at any
+point and is then done again, five times in all. Until it is through
+`status` says its install was cut short, and the updater has it repaired;
+after the fifth `status` says why it could not be put back, and the updater
+installs the tool from its source, once.
+
+### Room and packages
+
+Install and update checks leave 512 MiB and 2,048 free inodes on
+`/var/opt` for other services. They use space available to ordinary
+users and account for unpacking, temporary copies and backups. The
+root filesystem has a separate 5 MiB and 64 inode margin. MainApp uses
+the app archive in its `preinstalled_apps` directory under `/usr/lib`.
+The incoming archive is staged there before the old one is removed,
+even though the app runs from `/var/opt/public/oap`. These checks
+are estimates. Other processes can still consume storage during a run.
+
+Before checking space for an app install, the deploy tool can unlink its
+abandoned package copies in `preinstalled_apps`. The file needs the
+`.tgz.mgu-deploy.tmp-<pid>` suffix or an exact app, version and PID match
+in the interrupted install record for `.tgz.tmp-<pid>`. The writer must
+be gone. The check skips linked files, mounted paths, uncertain root
+mount state and files another user can write.
+
+The package path matters on both generations. MainApp uses it as the
+preinstalled source and MainApp-21 also uses its filenames for the
+installable list. The private rollback store under `/var/opt/mgu-deploy/kept`
+is accessible only to root. A link to it would leave MainApp without read
+access, and a snapshot of a symlink would save only the target name.
+Relocation needs a readable package store with a lifetime independent
+of rollback pruning, available before MainApp starts, and verified restore
+after an interrupted install on both generations.
+
+The safe mode service sets aside 64 MiB after five minutes of uptime
+when at least 1,088 MiB and more than 4,096 inodes are available.
+At a start with less than 128 MiB or fewer than 256 free inodes it
+releases this file before recording the start. This can give the unit
+room to start if the service still runs. It cannot restore overwritten
+data or clear an exhausted app quota.
+
+`status --json --no-journal` leaves out the last lines of each unit's
+journal, which take most of its time.
+
+`status --json` reports `storage.available` in bytes and `storage.inodes`
+for `/var/opt`, or `null` for `storage` if it cannot be measured, and
+`storage_system` the same for the root filesystem.
 
 `status --json` also gives `inputs`: each file the run read, with its stamp
 as it read it (`size:mtime:ctime:inode` as `lstat` gives them, times in
@@ -326,7 +463,7 @@ run left it; `/proc/mounts` as the first 16 hex digits of the sha256 of
 its text, nothing else of `/proc`, `/sys` or `/dev`. While every stamp
 holds, and the head unit and its app manager process are the same, the
 answer holds too, up to `inputs_until` (epoch ms) when it gives one; the
-units' states and journals, `running` and `app_uids` are live and not
+units' states and journals, `running`, `storage`, `storage_system` and `app_uids` are live and not
 covered. A run gives no `inputs` when its answer rests on more: a repair
 it made, left pending or that failed, another run holding the lock, an HMI
 it could not read, the head unit told by its running HMI, or a file it read
@@ -336,20 +473,100 @@ answer by them.
 `--repair` (the updater's) installs again an app `status` lists under
 `lost_apps`, from its kept package, once: after that, or when it fails,
 the app is listed under `lost_held` with the reason until it is installed
-from the Store. While safe mode is on, every lost app but the Store
+from the Store. The Store, which only it could install, is held until the
+next start of the head unit instead, so the repair tries it once at each
+start. A repair needs less free space than an install: it leaves 16 MiB
+and 128 inodes on `/var/opt`, 1 MiB and 16 inodes on the root filesystem.
+A capacity check that stops it before the app
+manager takes it leaves the app eligible for another start, and `status`
+gives the reason (the app's `short` under `lost_apps`). While safe mode
+is on, every lost app but the Store
 (which has **Leave safe mode**) is held; the Store too under an updater before
 0.8.47.
 
+On iDrive 7, `status --json`'s `fallback.lost` says that the provisioning
+fallback, which gives our apps their tiles, is off while apps of ours are
+installed. `fallback relist` (the updater's, once per start) turns it on again
+and restarts the app manager once, under the rules of "Bouncing the app
+manager"; an install with no app to install does the same.
+
 On iDrive 7, an app's first install frees app uids when the app manager has
-none left: the homes of our apps in `/var/opt/public/oap` that no registry
-entry uses go (not those changed in the last 10 minutes or that a process
-runs from). `status` shows the free app uids and those held by no app.
+none left: the old homes of Store apps, as `status` judges them (below),
+go, with their copies in the driver profiles' folders, their data archived
+first; not those changed in the last 10 minutes or that a process runs
+from. `status` shows the free app uids and those held by no app.
+
+In `status --json`, `app_uids` includes the UTC sample time (`sampled_at`)
+and all app IDs claiming each uid (`registered`). An empty registry, an
+unreadable entry, a missing or invalid uid or two claims on one uid make
+`registry_valid` false. The counts then describe only the readable claims.
+A held uid with `temporary: true` has only an unfinished install's package
+in `source_tmp`. A package name alone cannot establish that a home is
+safe to remove. `status --read-only` skips all upkeep.
+
+The app manager's update of an app deletes its registry entry and folders
+and writes them again. When the head unit goes off in between, the app
+manager finds no entry at its next start and installs the app again under
+a new uid, leaving the app's data in the old home and its uid held. On
+iDrive 7 an app update keeps a copy of those folders while it runs and
+marks the old home as one whose data follows the app. Tool maintenance
+keeps the copy and the snapshot while that app update is pending. Recovery
+restores only that app's listing, preserving changes to other listings.
+At the next start,
+before the app manager, the provisioning fallback's unit runs
+`recover-update`: an update cut short whose app has no readable registry
+entry is put back as it was before (the folders, the app's packages, the
+app list, then the entry, written whole), so the app keeps its uid and
+data, and its update can be installed again. When the app runs under a new
+uid anyway, its data, kvs and share folders and its copies in the driver
+profiles' folders move to its new home at the next start, or at a `status`
+while it does not run; what the new install had there is kept beside, and
+goes when the app is removed. Data that cannot be moved keeps its home, and
+nothing moves from a uid the app manager has given to another app.
+
+`status` (as root) removes the old home of a Store app the app manager
+registered under another uid, with its copies in the driver profiles'
+folders, which frees its uid; also a home holding only an install the app
+manager never finished of such an app. A Store app is one beyond doubt:
+the old home's source and the app's install both carry the
+`"mguLocalOnly"` mark this tool puts in every app package it installs and
+name the app, this tool's record has the app, and BMW's provisioning,
+read in full, does not name it (one that cannot be read counts as naming
+it). The homes of every other app, BMW's own included, are left exactly as
+they are. The home's data (its data, kvs and share folders and
+the profile copies) is archived first, as root, in
+`/var/opt/public/mgu-deploy-home-backups/` in the same encrypted storage
+(32 MB in all, the newest kept); a home whose data is larger or cannot be
+archived stays. Not a home whose data waits to move or was kept, one
+changed in the last 10 minutes or one a process runs from, and none while
+a uid claim is unreadable, the registry or driver profile storage is
+unavailable, or the app manager is installing. Duplicate claims block
+cleanup and data moves for the apps sharing that uid. A `status` stops
+after 20 seconds of this and the next one goes on. A uid can stay held
+after its home went, for a folder the driver profiles' encrypted storage
+keeps until its cache entry goes; it is free from the next start, and at
+once when the app manager has no uid left to give (the kernel's unused
+dentries and inodes are then dropped).
+
+On iDrive 7, an uninstall whose uid the app manager has meanwhile given to another app
+leaves that app's home and quota alone, and no restore or rollback puts
+back a registry entry whose uid another app holds.
 
 - **rollback <id>** switches a tool to its other kept version (an update
-  keeps the version before), or, on iDrive 7, an app to its kept older
-  package, carrying its data over. Refused on iDrive 8 apps.
+  keeps the version before), or an app to its kept older package, carrying
+  its data over. On iDrive 8 only while MainApp-21 makes app changes in
+  place, and every step in place: MainApp-21 uninstalls the app and
+  installs the older package. A step MainApp-21 does not take fails the
+  rollback: the app stays as it was, or its version is installed again in
+  place; when that cannot happen either, or the run is cut short, the app
+  comes back with its data at the next start of the head unit, or, when it
+  has to be installed again first, over the next two starts.
 - **backups** / **restore [name]**: every change is snapshotted first.
-  `stock` is the first snapshot ever taken; the 10 newest others are kept.
+  `stock` is the first snapshot ever taken; the three newest others are kept
+  across all components. Snapshots used by a running batch or an interrupted
+  update stay available for recovery. The current and previous versions kept
+  for rollback have their own retention. Identical packages can share blocks
+  between snapshots and the rollback copies.
   A restore puts back the files the snapshot recorded and keeps the deploy
   tool and the updater's sources and tokens. It needs `--yes`, or `YES`
   typed at a terminal. A restore of a snapshot taken under other firmware
@@ -556,7 +773,9 @@ failed until the next boot or the next install of its tool.
 
 `mgu-deploy` is a tool component like the others (`deploy/component.json`;
 `VERSION` in `mgu-deploy.js` equals its version). Its artifact is
-`deploy/unit/`, `tools/oap_link.js` and `tools/oap_pack.js`; `deploy/hu`,
+`deploy/unit/`, the crash wipe guard's library (built by `make
+check-target` in `deploy/wipe-guard`, the artifact's build step),
+`tools/oap_link.js` and `tools/oap_pack.js`; `deploy/hu`,
 `mgu-install.js`, the tests and this README are not part of it. A change to
 a file of the artifact adds its line under `## Unreleased` in
 `deploy/CHANGELOG.md`; the release sets the version (release/README.md,
@@ -575,8 +794,73 @@ update MainApp-21 rejects at that start is put back to the version before
 at the next one.
 
 After the car's first **Update apps and services** with BMW's backend, the
-backend's provisioning lists none of our apps; the deploy tool keeps their
-tiles listed through the provisioning fallback.
+backend's provisioning lists none of our apps. The provisioning fallback
+then gives each app of ours what its lines in the das files give it: its
+tile, and an `installable_apps` entry that has MainApp-21 install it from
+its package in `preinstalled_apps`, never from the backend. So, as under
+the das files, MainApp-21 installs an app of ours again at its start when
+it is not registered (after its app manager's supervisor wiped every app,
+or its registry entry was lost), and a queued update goes in at the next
+start.
+
+MainApp-21's crash handling wipes every app on the third crash in a row
+(the crash wipe guard, below, keeps ours through the first such wipe),
+so the fallback's in-place changes stop for the rest of the boot when
+MainApp-21 dies during one of them or within a minute after one. Until
+the next start, app changes are queued, and `status` reports why as
+`mainapp_guard`. MainApp-21 restarting for any other reason, the head
+unit's sleep included, leaves in-place changes on, and the tiles and
+listing stay in any case.
+
+### Crash wipe guard
+
+On iDrive 8, oapcontroller, which supervises MainApp-21, uninstalls every
+app and deletes its data when MainApp-21 crashes three times in a row, then
+starts MainApp-21 again, which installs only what provisioning lists. The
+deploy tool keeps our apps through that wipe: their registry entries, uids,
+homes and data, their data in every driver profile, their ACLs and tiles
+stay as they were, and nothing is installed again. BMW's apps are wiped and
+installed again (stock).
+
+- Only the first wipe of a crash row keeps our apps. oapcontroller wipes
+  again at the sixth crash of the same row; that wipe and any later one
+  removes everything, so an app of ours that keeps MainApp-21 crashing
+  cannot keep it down.
+- When a wipe is cut short (a power cut, a shutdown), oapcontroller deletes
+  everything at its next start. That keeps our apps only when the wipe cut
+  short was one that kept them.
+- A factory reset, an uninstall in the Store or in BMW's menus, `uninstall`
+  and `remove-all` remove our apps (stock).
+- From MainApp-21's own folder the wipe keeps its `data/version.json`
+  (without it MainApp-21 would take its next start for one after a
+  firmware update and disable every app), our apps' registry entries (an
+  entry that does not parse is not kept: that app is installed again), the
+  fallback's files and our apps' lines of `security/uids.txt`.
+
+The guard is a library preloaded into oapcontroller only. It interposes the
+functions that decide what each delete step removes, so each step skips our
+apps and removes the rest; an app whose profile folder entry it drops is
+never handed to persod's deletion either. Before it reads or changes a
+step's data, it checks that the data looks as expected; when it does not,
+that wipe runs stock from there on. A unit of the deploy tool,
+`mgu-deploy-wipe-guard.service`, runs before oapcontroller at each start
+(its drop-in `zz-mgu-deploy-wipe-guard.conf` pulls it in) and loads the
+library only when the head unit has everything it relies on: the functions
+it interposes, reached through the dynamic linker, and what it needs from
+uidrun's policy. Otherwise, and in safe mode, oapcontroller starts without
+it. The library looks up everything it uses by name when it loads and does
+nothing when something is missing. A crash of oapcontroller can restart
+the head unit, and repeated failed starts turn safe mode on, which keeps
+the guard off.
+
+Installs, rollbacks and `status` (as root) of the deploy tool set the guard
+up on iDrive 8; it is active from the next start of the head unit.
+`remove-all` takes it out. `status --json` reports it as `wipe_guard`, a
+`{"state", "reason"}` object: `{"state": "active", "reason": null}`,
+`{"state": "off", "reason": "<why>"}` (`not set up`, `safe mode is on`, or
+what the check at this start found) or `{"state": "pending", "reason":
+"active from the next start of the head unit"}`; `null` on iDrive 7. The library logs to
+oapcontroller's journal and to `/var/opt/mgu-deploy/wipe-guard/log`.
 
 ### IterioDev's App Manager
 
@@ -598,7 +882,11 @@ minutes, our tools' units stay off from the next start: **safe mode**. The
 guard runs first at each start and our tools' units start after it, so the
 start that follows the third failed one already runs without them. A
 shutdown in order (switching the car off, the Store's or the HMI's
-restart) never counts. BMW's units are never touched. Units marked
+restart) does not count. On a head unit with `hddmgr`, which remounts
+`/var/opt` read-only at each shutdown alongside `var-opt-ro.service`, the
+guard can find `/var/opt` read-only before it notes the shutdown; such a
+start counts like one without an orderly shutdown, except a restart one of
+our tools asked for, which never counts. BMW's units are never touched. Units marked
 `"runsInSafeMode": true` in their tool's `component.json` still run; give
 it to units that recover the head unit or leave safe mode:
 
@@ -627,6 +915,48 @@ own (`activate`, `postInstall`) gets its files only and is listed as
 an update after a firmware update; an install of such an app, already
 current, installs it afresh with its data kept.
 
+### Restart pending: changes to the app manager's files (iDrive 7)
+
+The app manager (MainApp) runs from two files that belong together: the
+fallback copy of `main.js`, bound over it, and `AppManagement.js`, both
+with app-privacy's edits. They change together, at a start of the head
+unit, before MainApp runs (`deploy/unit/fallback_pair.js`, run by
+`mgu-app-fallback.service`). An update or rollback of app-privacy, or of
+the deploy tool when its copy differs, is built and checked on temporary
+copies (refused when that fails), becomes the current version, and is
+listed in `pending_reboot`, which the Store shows as "Restart pending".
+Until that start neither file is written, the app manager is not
+restarted, and apps are installed, updated and removed in place.
+
+- **At the start** both files are built and checked in RAM and then put in
+  place. When a step fails, the start keeps the pair before.
+- **The first start on a new pair is a trial.** When MainApp dies within
+  180 s of its start, the MainApp that follows runs the pair before, in the
+  same process, so the supervisor counts one death. The pair that failed is
+  not tried again: with the same firmware, installing that version again is
+  refused, whatever was installed since. Another version of app-privacy or
+  the deploy tool is tried once more.
+  Without a pair before (the first start after a firmware update), the
+  stock files run for the rest of the start and the next start tries again.
+  A trial that four starts in a row do not finish ends the same way.
+- **A power cut** at any moment leaves a start that finishes or undoes the
+  change before MainApp runs (`/var/opt/mgu-deploy/pair/`).
+- `status --json` has it as `fallback.pair`: `{"state", "why", "at"}`,
+  `state` being `applied`, `trial` (the first start), `kept` (the pair
+  before is in use, `why`) or `retry` (this start could not change the
+  files, `why`; the next tries again). `verify` rolls app-privacy back when
+  its pair failed.
+- The files are known by their checksums, recorded when they were put in
+  place, and the app manager's age by the boot id and the uptime: a head
+  unit's clock is years behind until it is set during the start.
+
+These still restart the app manager at once: the first app on a stock
+unit; an app change it cannot make in place; the provisioning fallback or
+an app's registration lost; the removal of app-privacy; an app-privacy
+update while the files in place are not the ones recorded, or without the
+fallback. A deploy tool from before `fallback_pair.js` is refused as an
+update or rollback while the installed app-privacy is not in effect.
+
 ### Bouncing the app manager
 
 On iDrive 7, an app install the running app manager cannot make in place
@@ -640,10 +970,10 @@ changes wait for the next start of the head unit.
 ## Tests
 
 ```sh
-node deploy/test/run.js              # MGU_TEST_ONLY=testKit,... runs those test functions only; MGU_TEST_INSTALL_EXE=<file> runs an mgu-install executable in place of the script
-sh deploy/test/run.sh                # in Docker: the unit's code on Node 8.16.2 (MGU_TEST_UNIT_NODE)
+sh deploy/test/run.sh                # in Docker, as root: the unit's code on Node 8.16.2 (MGU_TEST_UNIT_NODE); MGU_TEST_ONLY=testToolInstall,testApps runs those test functions only; MGU_TEST_INSTALL_EXE=<file> runs an mgu-install executable in place of the script
 node tools/test/run.js               # the linker and packer; sh tools/test/run.sh: on Node 8.16.2
 MGU_TEST_NODE_VERSION=8.9.4 sh deploy/test/run.sh   # both run.sh: on Node 8.9.4
+make -C deploy/wipe-guard test check-target   # the crash wipe guard's boot check and helper; its library's build and checks
 ```
 
 They run offline, against a fake root.

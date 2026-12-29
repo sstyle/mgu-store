@@ -36,6 +36,8 @@
  * not have) and leaves nothing.
  * With $FAKE_MGR_DROP set to an app id, every update first deletes that
  * app's registry entry, as MainApp drops an app whose start fails.
+ * With $FAKE_MGR_REUSE_UID set to an app id, an uninstall hands the freed
+ * uid straight to that app, as MainApp installing one of its own apps then.
  * With $FAKE_MGR_UID_ONLY set, a fresh install stops after its uids.txt
  * line, with no registry entry.
  * With $FAKE_MGR_NO_KEYCHAIN set, a fresh install writes no keychain. With
@@ -125,7 +127,9 @@ function install(id, how, source) {
     const used = new Set(entries().map((e) => e.entry && e.entry.userId));
     let uid = range.min;
     // $FAKE_MGR_HOMES_HELD: a uid whose home is there is held (repquota lists it)
-    while (used.has(uid) || (env.FAKE_MGR_HOMES_HELD && fs.existsSync(home(uid)))) uid += 1;
+    // $FAKE_MGR_SKIP_UIDS: uids it gives no app (comma-separated)
+    const skip = (env.FAKE_MGR_SKIP_UIDS || '').split(',').map(Number);
+    while (used.has(uid) || skip.indexOf(uid) >= 0 || (env.FAKE_MGR_HOMES_HELD && fs.existsSync(home(uid)))) uid += 1;
     if (uid > range.max) {
         log(`no free uid for ${id}`);
         return null;
@@ -137,6 +141,8 @@ function install(id, how, source) {
     }
     unpack(pkg.file, path.join(h, 'source'));
     write(path.join(h, 'someipInterfaces', 'acl.json'), '{}\n');
+    // $FAKE_MGR_MAKES_DATA: the app writes its data folder as it starts
+    if (env.FAKE_MGR_MAKES_DATA) write(path.join(h, 'data', 'made.json'), '{}\n');
     if (!env.FAKE_MGR_NO_KEYCHAIN) {
         write(path.join(h, 'security', 'joynrKeyChain.json'), '{"fake":true}\n');
     }
@@ -193,6 +199,13 @@ function uninstall(id, how) {
     const uids = path.join(mgr, 'security', 'uids.txt');
     fs.writeFileSync(uids, fs.readFileSync(uids, 'utf8').split('\n').filter((l) => l !== `${e.entry.userId}=${id}`).join('\n'));
     log(`uninstall ${id} uid ${e.entry.userId}${how || ''}`);
+    const other = process.env.FAKE_MGR_REUSE_UID;
+    if (other) {
+        fs.mkdirSync(path.join(home(e.entry.userId), 'source'), { recursive: true });
+        fs.writeFileSync(path.join(home(e.entry.userId), 'source', 'package.json'), JSON.stringify({ name: other, version: '1.0.0' }) + '\n');
+        fs.writeFileSync(path.join(path.dirname(e.file), `${other}.json`), JSON.stringify({ userId: e.entry.userId, installationSource: 'PREINSTALLED' }));
+        log(`install ${other} uid ${e.entry.userId} (reused)`);
+    }
     return true;
 }
 

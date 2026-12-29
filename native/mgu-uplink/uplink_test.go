@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +16,17 @@ func writeFile(t *testing.T, path, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestShippedConfig(t *testing.T) {
+	c := defaults()
+	if err := c.read("mgu-uplink.conf", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.validate(); err != nil || !c.USBPhone || c.WiFi || c.Preferred != "" ||
+		c.Settings != "/var/opt/mgu-uplink/mgu-uplink.settings.conf" {
+		t.Fatalf("shipped conf: %+v %v", c, err)
 	}
 }
 
@@ -110,7 +122,10 @@ func TestResolveUIDs(t *testing.T) {
 	c.Apps = []string{"store", "missing", "doom"}
 	c.UIDs = []int{12990, 12207}
 	writeFile(t, c.uidsFile(), "12203=trigger_service\n12205=store\n12207=doom")
-	uids, byApp, missing := resolveUIDs(c)
+	uids, byApp, missing, err := resolveUIDsWith(c, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !reflect.DeepEqual(uids, []int{12205, 12207, 12990}) ||
 		!reflect.DeepEqual(byApp, map[string]int{"store": 12205, "doom": 12207}) ||
 		!reflect.DeepEqual(missing, []string{"missing"}) {
@@ -122,23 +137,33 @@ func TestHookLease(t *testing.T) {
 	env := map[string]string{"ip": "192.168.8.100", "subnet": "255.255.255.0", "router": "192.168.8.1 192.168.8.2",
 		"dns": "192.168.8.1 fe80::1", "lease": "43200"}
 	e := eventFromEnv("bound", func(k string) string { return env[k] })
-	l, err := e.lease("vethuplink")
+	l, err := e.lease("vethuplink", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.IP != "192.168.8.100" || l.Prefix != 24 || l.Router != "192.168.8.1" ||
+	if l.IP != "192.168.8.100" || l.DNSSource != "" || l.Prefix != 24 || l.Router != "192.168.8.1" ||
 		!reflect.DeepEqual(l.DNS, []string{"192.168.8.1"}) || l.LeaseSec != 43200 || l.Interface != "vethuplink" {
 		t.Fatalf("lease %+v", l)
 	}
+	if l, err := e.lease("vethuplink", false); err != nil || l.DNSSource != "192.168.8.100" {
+		t.Fatalf("lease without port selectors: %+v, %v", l, err)
+	}
 	env["router"] = ""
-	if _, err := eventFromEnv("bound", func(k string) string { return env[k] }).lease("vethuplink"); err == nil {
+	if _, err := eventFromEnv("bound", func(k string) string { return env[k] }).lease("vethuplink", true); err == nil {
 		t.Fatal("lease without a router accepted")
 	}
 }
 
 func TestNftRuleset(t *testing.T) {
-	r := nftRuleset([]string{"vethuplink", "wlan1"}, []int{12205, 12990})
+	r := nftRuleset([]string{"vethuplink", "wlan1"}, []int{12205, 12990}, pageAccess{ifname: "vethuplink", from: "172.20.10.1", to: "172.20.10.2"})
+	if strings.Count(r, "tcp dport") != 1 {
+		t.Errorf("want one way in, the router's to the phone page:\n%s", r)
+	}
+	if n := nftRuleset([]string{"vethuplink"}, []int{12205}, pageAccess{ifname: "vethuplink", from: "1.2.3.4; drop", to: "172.20.10.2"}); strings.Contains(n, "tcp dport") {
+		t.Errorf("a router that is no IPv4 address let in:\n%s", n)
+	}
 	for _, want := range []string{
+		"\t\tiifname \"vethuplink\" udp sport 67 udp dport 68 accept\n\t\tiifname \"vethuplink\" ip saddr 172.20.10.1 ip daddr 172.20.10.2 tcp dport 8470 accept\n\t\tiifname \"vethuplink\" counter drop\n",
 		"add table inet mgu_uplink\ndelete table inet mgu_uplink\n",
 		`oifname "vethuplink" meta nfproto ipv4 meta skuid 12205 accept`,
 		`oifname "vethuplink" meta nfproto ipv4 meta skuid 12990 accept`,
@@ -157,7 +182,7 @@ func TestNftRuleset(t *testing.T) {
 
 func TestWantRules(t *testing.T) {
 	c := defaults()
-	want := wantRules(c, []int{12205, 12990}, nil)
+	want := wantRules(c, []int{12205, 12990}, nil, nil)
 	if len(want) != 4 {
 		t.Fatalf("%d rules, want 4 (2 per uid)", len(want))
 	}
@@ -178,12 +203,10 @@ func TestWantRules(t *testing.T) {
 }
 
 // fakeNetdev adds /sys/class/net/<name> with its USB interface and device.
-func fakeNetdev(t *testing.T, sys, name, typ, driver, vid, pid string) {
+func fakeNetdev(t *testing.T, sys, name, typ, driver string) {
 	t.Helper()
 	dev := filepath.Join(sys, "devices", name, "1-1")
 	intf := filepath.Join(dev, "1-1:1.0")
-	writeFile(t, filepath.Join(dev, "idVendor"), vid+"\n")
-	writeFile(t, filepath.Join(dev, "idProduct"), pid+"\n")
 	for _, d := range []string{filepath.Join(sys, "bus", "usb"), filepath.Join(sys, "drivers", driver)} {
 		os.MkdirAll(d, 0755)
 	}
@@ -198,18 +221,18 @@ func fakeNetdev(t *testing.T, sys, name, typ, driver, vid, pid string) {
 func TestUSBNetdevs(t *testing.T) {
 	sys := t.TempDir()
 	class := filepath.Join(sys, "class", "net")
-	fakeNetdev(t, sys, "eth2", "1", "ax88179_178a", "0b95", "1790")
-	fakeNetdev(t, sys, "eth1", "1", "asix", "0b95", "772b")
-	fakeNetdev(t, sys, "wlan0", "1", "rndis_host", "1234", "0001")
+	fakeNetdev(t, sys, "eth2", "1", "ax88179_178a")
+	fakeNetdev(t, sys, "eth1", "1", "asix")
+	fakeNetdev(t, sys, "wlan0", "1", "rndis_host")
 	os.MkdirAll(filepath.Join(class, "wlan0", "wireless"), 0755)
-	fakeNetdev(t, sys, "wwan0", "519", "qmi_wwan", "1199", "9071")
-	fakeNetdev(t, sys, "eth3", "1", "unknown_drv", "abcd", "0001")
+	fakeNetdev(t, sys, "wwan0", "519", "qmi_wwan")
+	fakeNetdev(t, sys, "eth3", "1", "unknown_drv")
 	writeFile(t, filepath.Join(class, "eth0", "type"), "1\n") // not USB
 
 	if got := usbNetdevs(class); !reflect.DeepEqual(got, []string{"eth1", "eth2"}) {
 		t.Errorf("any adapter: %v", got)
 	}
-	fakeNetdev(t, sys, Ifname, "1", "asix", "0b95", "7720")
+	fakeNetdev(t, sys, Ifname, "1", "asix")
 	if got := usbNetdevs(class); len(got) == 0 || got[0] != Ifname {
 		t.Errorf("leftover %s not first: %v", Ifname, got)
 	}
@@ -261,15 +284,298 @@ func TestSameLeaseIgnoresOnlyRenewTime(t *testing.T) {
 	l := Lease{Interface: Ifname, IP: "192.168.8.100", Prefix: 24, Router: "192.168.8.1", DNS: []string{"192.168.8.1"}, LeaseSec: 3600, Updated: "2026-11-19T10:00:00Z"}
 	renewed := l
 	renewed.Updated = "2026-11-19T10:30:00Z"
-	if !sameLease(marshalJSON(l), marshalJSON(renewed)) {
+	if !sameAppLease(marshalJSON(l), marshalJSON(renewed), &renewed) {
 		t.Error("a renewal that changes only its time rewrites the apps' files")
 	}
 	moved := renewed
 	moved.DNS = []string{"8.8.8.8"}
-	if sameLease(marshalJSON(l), marshalJSON(moved)) {
+	if sameAppLease(marshalJSON(l), marshalJSON(moved), &moved) {
 		t.Error("new dns servers do not reach the apps")
 	}
-	if sameLease(nil, marshalJSON(l)) {
+	if sameAppLease(nil, marshalJSON(l), &l) {
 		t.Error("an app without the file does not get it")
+	}
+}
+
+func TestEnsureUnitAcceptSingleCall(t *testing.T) {
+	defer func(f func(string, ...string) (string, error)) { runNFT = f }(runNFT)
+
+	// Chain absent: single nft invocation, no error.
+	var calls [][]string
+	runNFT = func(stdin string, args ...string) (string, error) {
+		calls = append(calls, args)
+		return "", errors.New("No such file or directory")
+	}
+	if err := ensureUnitAccept([]string{Ifname}); err != nil {
+		t.Fatalf("chain absent: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("chain absent made %d nft calls, want 1: %v", len(calls), calls)
+	}
+
+	// Chain present and already matching: single nft invocation.
+	calls = nil
+	runNFT = func(stdin string, args ...string) (string, error) {
+		calls = append(calls, args)
+		return "table ip filter {\n\tchain output {\n\t\toifname \"" + Ifname + "\" accept comment \"" + nftComment + "\" # handle 12\n\t}\n}\n", nil
+	}
+	if err := ensureUnitAccept([]string{Ifname}); err != nil {
+		t.Fatalf("matching: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("matching rules made %d nft calls, want 1: %v", len(calls), calls)
+	}
+}
+
+func TestReconcileFirewallCadence(t *testing.T) {
+	defer func(f func(string, ...string) (string, error)) { runNFT = f }(runNFT)
+	c := defaults()
+	s := &service{cfg: c, up: newScanUplink(c)}
+
+	tablePresent := true
+	var calls []string
+	runNFT = func(stdin string, args ...string) (string, error) {
+		cmd := strings.Join(args, " ")
+		calls = append(calls, cmd)
+		switch cmd {
+		case "list table inet " + nftTable:
+			if !tablePresent {
+				return "", errors.New("absent")
+			}
+			return "", nil
+		case "-a list chain ip filter output":
+			return "oifname \"" + Ifname + "\" accept comment \"" + nftComment + "\" # handle 5\n", nil
+		}
+		return "", nil
+	}
+
+	// Initial forced apply installs firewall.
+	if err := s.reconcileFirewall(true, false, []int{12205}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) == 0 || calls[0] != "-f -" {
+		t.Fatalf("initial apply: %v", calls)
+	}
+
+	// Idle ticks within fwCheckEvery invoke no nft subprocesses.
+	calls = nil
+	if err := s.reconcileFirewall(false, false, []int{12205}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("idle tick ran nft: %v", calls)
+	}
+
+	// UID change applies immediately without waiting for fwCheckEvery.
+	if err := s.reconcileFirewall(false, true, []int{12205, 12990}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) == 0 || calls[0] != "-f -" {
+		t.Fatalf("uid change did not apply immediately: %v", calls)
+	}
+
+	// After fwCheckEvery, periodic check verifies table and chain without re-applying.
+	calls = nil
+	s.fwCheckedAt = s.fwCheckedAt.Add(-fwCheckEvery)
+	if err := s.reconcileFirewall(false, false, []int{12205, 12990}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"list table inet " + nftTable, "-a list chain ip filter output"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("periodic check calls %v, want %v", calls, want)
+	}
+
+	// If table disappeared on next periodic check, applyFirewall restores it.
+	calls = nil
+	tablePresent = false
+	s.fwCheckedAt = s.fwCheckedAt.Add(-fwCheckEvery)
+	if err := s.reconcileFirewall(false, false, []int{12205, 12990}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) < 2 || calls[1] != "-f -" {
+		t.Fatalf("missing table not restored: %v", calls)
+	}
+}
+
+func TestReconcileAppStateSkipAndResync(t *testing.T) {
+	c := defaults()
+	c.OAPDir, c.RunDir = t.TempDir(), t.TempDir()
+	l := &Lease{Interface: Ifname, IP: "192.168.8.100", Prefix: 24, Router: "192.168.8.1", DNS: []string{"1.1.1.1"}, Updated: "t1"}
+	s := &service{cfg: c, lease: l}
+	byApp := map[string]int{}
+
+	if err := s.reconcileAppState(true, false, byApp); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(c.leaseFile()) {
+		t.Fatal("lease.json not written")
+	}
+
+	// Unchanged state within appSyncEvery skips syncAppState.
+	os.Remove(c.leaseFile())
+	if err := s.reconcileAppState(false, false, byApp); err != nil {
+		t.Fatal(err)
+	}
+	if exists(c.leaseFile()) {
+		t.Fatal("syncAppState ran on unchanged idle tick")
+	}
+
+	// Lease change triggers immediate sync.
+	l2 := *l
+	l2.Updated = "t2"
+	s.lease = &l2
+	if err := s.reconcileAppState(false, false, byApp); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(c.leaseFile()) {
+		t.Fatal("lease change did not sync")
+	}
+
+	// Periodic resync picks up external changes after appSyncEvery.
+	os.Remove(c.leaseFile())
+	s.appSyncedAt = s.appSyncedAt.Add(-appSyncEvery)
+	if err := s.reconcileAppState(false, false, byApp); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(c.leaseFile()) {
+		t.Fatal("periodic resync did not restore lease.json")
+	}
+}
+
+func TestEnsureUnitAcceptDeleteErrorStillInserts(t *testing.T) {
+	defer func(f func(string, ...string) (string, error)) { runNFT = f }(runNFT)
+	var changes []string
+	runNFT = func(stdin string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "-a" {
+			return "table ip filter {\n\tchain output {\n\t\toifname \"" + Ifname + "\" accept comment \"" + nftComment + "\" # handle 12\n\t}\n}\n", nil
+		}
+		changes = append(changes, strings.Join(args, " "))
+		if len(args) > 0 && args[0] == "delete" {
+			return "", errors.New("stale handle")
+		}
+		return "", nil
+	}
+	if err := ensureUnitAccept([]string{Ifname, "wlan0"}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	want := []string{
+		"delete rule ip filter output handle 12",
+		`insert rule ip filter output oifname "` + Ifname + `" accept comment "` + nftComment + `"`,
+		`insert rule ip filter output oifname "wlan0" accept comment "` + nftComment + `"`,
+	}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes=%q, want %q", changes, want)
+	}
+}
+
+func TestWiFiSignalHysteresis(t *testing.T) {
+	p := newWiFiProvider(defaults(), "")
+	check := func(sample, want int) {
+		t.Helper()
+		p.publish(wifiStatus{Enabled: true, Link: "connected", SSID: "Home", Signal: &sample})
+		got := p.status().Signal
+		if got == nil {
+			t.Fatalf("missing signal after %d dBm", sample)
+		}
+		if *got != want {
+			t.Fatalf("after %d dBm: got %d, want %d", sample, *got, want)
+		}
+	}
+	check(-60, -60)
+	check(-58, -60) // suppress 2 dBm jitter
+	check(-57, -57) // publish a 3 dBm change immediately
+}
+
+func TestPhoneBandRetriesEachTick(t *testing.T) {
+	p := newWiFiProvider(defaults(), "")
+	calls := 0
+	p.groupFreq = func(string) (int, error) {
+		calls++
+		return 0, errors.New("not ready")
+	}
+	sess := projSession{kind: projCarPlay, ifaces: []string{"p2p-wlan0-0"}}
+	if b := p.phoneBand(sess); b != 0 || calls != 1 {
+		t.Fatalf("first call: band=%d calls=%d", b, calls)
+	}
+	p.groupFreq = func(string) (int, error) {
+		calls++
+		return 5745, nil
+	}
+	if b := p.phoneBand(sess); b != 5 || calls != 2 {
+		t.Fatalf("immediate retry: band=%d calls=%d", b, calls)
+	}
+}
+
+// A group the car took down and set up again within its quiet has its
+// frequency read again: it may be on another band.
+func TestPhoneBandGroupBack(t *testing.T) {
+	dir := t.TempDir()
+	p := newWiFiProvider(defaults(), "")
+	p.sys, p.proc = filepath.Join(dir, "sys"), filepath.Join(dir, "proc")
+	group := filepath.Join(p.sys, "p2p-wlan0-0")
+	os.MkdirAll(group, 0755)
+	freq, calls := 5745, 0
+	p.groupFreq = func(string) (int, error) {
+		calls++
+		if !exists(group) {
+			return 0, errors.New("no such interface")
+		}
+		return freq, nil
+	}
+	rx := map[string]uint64{"p2p-wlan0-0": 100}
+	look := func() projSession {
+		rx["p2p-wlan0-0"] += 1500
+		fakeProc(t, p.proc, rx)
+		return p.session()
+	}
+	look()
+	if s := look(); p.phoneBand(s) != 5 || p.phoneBand(look()) != 5 || calls != 1 {
+		t.Fatalf("on 5 GHz: %d reads", calls)
+	}
+	os.RemoveAll(group)
+	delete(rx, "p2p-wlan0-0")
+	fakeProc(t, p.proc, rx)
+	if s := p.session(); !s.inUse() || p.phoneBand(s) != 0 {
+		t.Fatalf("gone: %+v", s)
+	}
+	os.MkdirAll(group, 0755)
+	freq, rx["p2p-wlan0-0"] = 2437, 10
+	if s := look(); p.phoneBand(s) != 2 {
+		t.Fatalf("back on 2.4 GHz: %+v %v", s, p.freqs)
+	}
+}
+
+func TestFramerTXBufReuse(t *testing.T) {
+	par := ntbParams{formats: 1, outMax: 2048, outDiv: 4, outRem: 0, outAlign: 4}
+	big := make([]byte, 200)
+	for i := range big {
+		big[i] = 0xee
+	}
+	small := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+	// NCM reuse from larger frame to smaller frame preserves zero terminator.
+	buf := buildNTB16Into(nil, 1, big, par)
+	if len(buf) < 28 {
+		t.Fatalf("short NCM block: %x", buf)
+	}
+	copy(buf[24:28], []byte{0xff, 0xff, 0xff, 0xff})
+	buf = buildNTB16Into(buf, 2, small, par)
+	if len(buf) < 28 || string(buf[24:28]) != "\x00\x00\x00\x00" {
+		t.Fatalf("missing NCM terminator: %x", buf)
+	}
+	var got [][]byte
+	if err := parseNTB16(buf, func(f []byte) { got = append(got, append([]byte{}, f...)) }); err != nil {
+		t.Fatalf("parseNTB16: %v", err)
+	}
+	if len(got) != 1 || string(got[0]) != string(small) {
+		t.Fatalf("ncm reuse: got %x want %x", got, small)
+	}
+	// RNDIS reuse clears trailing pad byte after a larger frame.
+	rbuf := rndisPacketInto(nil, make([]byte, 600), 512)
+	if len(rbuf) <= 512 {
+		t.Fatalf("short RNDIS packet: %x", rbuf)
+	}
+	rbuf[512] = 0xff
+	rbuf = rndisPacketInto(rbuf, make([]byte, 468), 512)
+	if len(rbuf) != 513 || rbuf[512] != 0 {
+		t.Fatalf("rndis reuse pad byte: len=%d packet=%x", len(rbuf), rbuf)
 	}
 }

@@ -4,7 +4,8 @@ package main
 // Android Auto run on the car's 5 GHz P2P group when they can, and a
 // station on the same band shares the radio's core with them, so the
 // uplink joins a network on 2.4 GHz only (freq_list and scan_freq of the
-// 2.4 GHz channels, kept in wpa.conf) when it has been seen on 2.4 GHz.
+// 2.4 GHz channels, kept in wpa.conf; either line reads as 2.4 GHz only)
+// when it has been seen on 2.4 GHz.
 // "Allow 5 GHz" (wifi_5ghz = on, the wifi-5ghz request) joins on every
 // band. Nobody is cut off:
 //
@@ -17,10 +18,10 @@ package main
 //   - a supplicant that refuses a freq_list keeps every network on every
 //     band (one retry, then not asked again);
 //   - while a network on 2.4 GHz only is not in range, a scan on every
-//     channel every wifiBandScan (not during a wireless session) finds it
+//     channel every wifiBandScan (not while the car's Wi-Fi is in use) finds it
 //     on 5 GHz;
-//   - a network saved before this has no freq_list: on every band until it
-//     is seen on 2.4 GHz.
+//   - a network saved without either line is on every band until it is
+//     seen on 2.4 GHz.
 //
 // A network's band changes only while the supplicant is not on it: on our
 // wpa_supplicant a SET_NETWORK flushes the network's PMKSA, which would end
@@ -50,17 +51,6 @@ func bandBit(freq int) int {
 	return 0
 }
 
-// bandsOf is each name's bands among rows.
-func bandsOf(rows []wifiNetwork) map[string]int {
-	out := map[string]int{}
-	for _, r := range rows {
-		if r.SSID != "" {
-			out[r.SSID] |= r.bands
-		}
-	}
-	return out
-}
-
 // only24 says whether a freq_list holds 2.4 GHz channels only.
 func only24(list string) bool {
 	f := strings.Fields(list)
@@ -85,17 +75,25 @@ func (p *wifiProvider) limit24(ssid string) bool {
 // the latest scan finds it, while no join runs. held: the supplicant's own
 // scans are off (scanHold). With reqMu held.
 func (p *wifiProvider) reviewBands(st *wifiStatus, ws map[string]string, sess projSession, held bool) {
+	// a supplicant that gave no status (starting, ending, hung) is asked
+	// nothing more this tick, and the time it gave none is no time a
+	// network in range stayed unjoined
+	if ws["wpa_state"] == "" {
+		p.stuckSince = nil
+		return
+	}
 	p.mu.Lock()
 	allow5, reset := p.allow5, p.bandReset
 	p.bandReset = false
 	p.mu.Unlock()
 	if reset {
 		clear(p.dropped)
+		p.stuckSince = nil
 	}
 	now := time.Now()
 	on := st.Link == "connected" || st.Link == "connecting"
-	cur := unescape(ws["ssid"])
-	var stuck []string
+	searching := !on && !held
+	var waiting map[string]time.Time
 	lost := false
 	for ssid, was := range p.wpa.limited() {
 		b := p.bands[ssid]
@@ -108,11 +106,26 @@ func (p *wifiProvider) reviewBands(st *wifiStatus, ws map[string]string, sess pr
 		case b&bit5 != 0:
 			want = false // on 5 GHz only
 		}
-		if want && b&bit24 != 0 {
-			stuck = append(stuck, ssid)
+		if searching && want && b&bit24 != 0 {
+			since := p.stuckSince[ssid]
+			if since.IsZero() {
+				since = now
+			}
+			if now.Sub(since) > joinTimeout {
+				logf("wifi: %q in range on 2.4 GHz but not joined in %s: on every band", ssid, humanDuration(joinTimeout))
+				p.dropped[ssid], want = true, false
+			} else {
+				if waiting == nil {
+					waiting = make(map[string]time.Time)
+				}
+				waiting[ssid] = since
+			}
 		}
 		lost = lost || want && b == 0
-		if want == was || on && ssid == cur {
+		// limit sets only what is not so already, and saves only then:
+		// a network half on 2.4 GHz only (one of the two lines) is put
+		// right even when it reads as wanted
+		if on && ssid == st.SSID {
 			continue
 		}
 		now24, err := p.wpa.limit(ssid, want)
@@ -129,20 +142,8 @@ func (p *wifiProvider) reviewBands(st *wifiStatus, ws map[string]string, sess pr
 			logf("wifi: %q on every band", ssid)
 		}
 	}
-	searching := !on && !held
-	switch {
-	case !searching || len(stuck) == 0:
-		p.stuckSince = time.Time{}
-	case p.stuckSince.IsZero():
-		p.stuckSince = now
-	case now.Sub(p.stuckSince) > joinTimeout:
-		for _, ssid := range stuck {
-			logf("wifi: %q in range on 2.4 GHz but not joined in %s: on every band", ssid, humanDuration(joinTimeout))
-			p.dropped[ssid] = true
-		}
-		p.stuckSince = time.Time{}
-	}
-	if searching && lost && sess.kind == "" && now.After(p.bandScanAt) {
+	p.stuckSince = waiting
+	if searching && lost && !sess.inUse() && now.After(p.bandScanAt) {
 		p.bandScanAt = now.Add(wifiBandScan)
 		if err := p.wpa.scan(); err != nil {
 			logf("wifi: %v", err)

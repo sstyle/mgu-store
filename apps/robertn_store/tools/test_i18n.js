@@ -18,11 +18,13 @@
  *   node tools/test_i18n.js
  */
 const assert = require('assert');
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
 const HERE = path.join(__dirname, '..');
 const SRC = path.join(HERE, 'src');
+const FONT_TOOL = path.resolve(HERE, '../../native/mgu-store-fonts');
 const TREE = path.join(HERE, require('../mgu-app.json').tree);
 const i18n = require(path.join(SRC, 'i18n.js'));
 const { texts, sid } = require('./gen_rhmi.js');
@@ -33,7 +35,7 @@ const ok = (cond, msg) => { checks += 1; assert(cond, msg); };
 const eq = (got, want, msg) => { checks += 1; assert.deepStrictEqual(got, want, msg); };
 
 /* ---- the words the Store shows ---- */
-const sources = fs.readdirSync(SRC).filter((n) => /\.js$/.test(n) && !/^font_/.test(n) && n !== 'locales.js')
+const sources = fs.readdirSync(SRC).filter((n) => /\.js$/.test(n) && n !== 'locales.js')
     .map((n) => fs.readFileSync(path.join(SRC, n), 'utf8'));
 const used = new Set();
 const literal = /\btr\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1\s*[,)]/g;
@@ -72,10 +74,11 @@ const layoutWords = (screens) => screens.forEach((s) => s.components.forEach((c)
 layoutWords(require(path.join(SRC, 'am_screens.js')).screens);
 layoutWords(require(path.join(SRC, 'store_compact.js')).compact(1796, 632).screens);
 // the widget screens' string ids
-const en = texts()['en_GB.json'];
+const generated = texts();
+const en = generated['en_GB.json'];
 Object.keys(en).filter((id) => en[id]).forEach((id) => used.add(en[id]));
 // names, not words
-['Store, grid\nInstalled, check\nUSB, usb\nSettings, gear', 'USB', 'Wi-Fi'].forEach((w) => used.delete(w));
+['USB', 'Wi-Fi'].forEach((w) => used.delete(w));
 
 /* ---- each locale ---- */
 // the oap-sdk's text file of each HMI display language (CommonTypesConverters LANGUAGE_SOMEIP_TO_TS_MAP)
@@ -92,21 +95,48 @@ const SDK_TEXTS = {
 const placeholders = (s) => (s.match(/\{\d+\}/g) || []).sort();
 const all = locales.read();
 ok(all.length > 0, 'a locale');
+{
+    const read = fs.readFileSync;
+    const de = path.join(HERE, 'locales', 'de.json');
+    try {
+        fs.readFileSync = (file, enc) => file === de
+            ? JSON.stringify(Object.assign(JSON.parse(read(file, enc)), { code: '../other' })) : read(file, enc);
+        eq(locales.read(), all, 'the filename determines the package locale even with a conflicting code');
+    } finally {
+        fs.readFileSync = read;
+    }
+}
+{
+    const fit = (...codes) => spawnSync(process.execPath, [path.join(__dirname, 'test_fit.js'), ...codes], { encoding: 'utf8' });
+    const single = fit('de');
+    eq(single.status, 0, single.stderr);
+    ok(single.stdout.includes('fit: 1 locale(s)'), 'fit counts only the requested locale');
+    const mixed = fit('de', 'ar', 'bogus');
+    ok(mixed.status !== 0 && mixed.stderr.includes('ar, bogus'), 'fit rejects every non-drawable or unknown code');
+}
 eq(fs.readFileSync(locales.OUT, 'utf8'), locales.source(), 'src/locales.js as tools/gen_locales.js writes it');
 eq(i18n.codes(), all.map((l) => l.code), 'every locale in the Store');
+const LOCALES = require(path.join(SRC, 'locales.js'));
+ok(LOCALES.every((l) => l.words === undefined && l.rhmiTexts === undefined), 'src/locales.js holds index metadata only');
+eq(fs.readdirSync(locales.PKG_DIR).filter((n) => /\.json$/.test(n)).sort(),
+    all.map((l) => `${l.code}.json`).sort(), 'package/locales/ has one file per locale');
+all.forEach((l) => {
+    eq(fs.readFileSync(path.join(locales.PKG_DIR, `${l.code}.json`), 'utf8'), JSON.stringify(l.words),
+        `package/locales/${l.code}.json matches locales/${l.code}.json words`);
+});
 all.forEach((l) => {
     const n = `${l.code}.json`;
     ok(Array.isArray(l.hmiLanguages) && l.hmiLanguages.length && l.hmiLanguages.every((h) => /^[A-Z_]+$/.test(h)), `${n}: hmiLanguages`);
     eq(l.rhmiTexts, l.hmiLanguages.map((h) => SDK_TEXTS[h]), `${n}: rhmiTexts, the oap-sdk's file of each of its HMI languages`);
     ok(l.drawn === undefined || l.drawn === false, `${n}: drawn`);
-    ok(l.words && typeof l.words === 'object', `${n}: words`);
     Object.keys(l.words).forEach((k) => {
         ok(typeof l.words[k] === 'string' && l.words[k].trim() !== '', `${n}: "${k}" is translated`);
         eq(placeholders(l.words[k]), placeholders(k), `${n}: "${k}" has the placeholders of its English`);
         ok(!/[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/.test(l.words[k]), `${n}: "${k}" has no hidden characters`);
         eq(l.words[k], l.words[k].normalize('NFC'), `${n}: "${k}" is NFC`);
-        eq(l.words[k].split(/\S/).length > 1 && /^\s|\s$/.test(k) ? [/^\s/.test(l.words[k]), /\s$/.test(l.words[k])] : null,
-            /^\s|\s$/.test(k) && l.words[k].split(/\S/).length > 1 ? [/^\s/.test(k), /\s$/.test(k)] : null, `${n}: "${k}" keeps its outer spaces`);
+        if (/^\s|\s$/.test(k)) {
+            eq([/^\s/.test(l.words[k]), /\s$/.test(l.words[k])], [/^\s/.test(k), /\s$/.test(k)], `${n}: "${k}" keeps its outer spaces`);
+        }
     });
     const orphans = Object.keys(l.words).filter((k) => !used.has(k));
     eq(orphans, [], `${n}: translations of words the Store does not show`);
@@ -115,8 +145,9 @@ all.forEach((l) => {
     // its RHMI text files: the widget screens' words in them
     l.rhmiTexts.forEach((name) => {
         const file = path.join(TREE, 'rhmiData', 'variantGroups', 'Common', 'texts', `${name}.json`);
-        eq(JSON.parse(fs.readFileSync(file, 'utf8')), texts()[`${name}.json`], `${file}: as tools/gen_rhmi.js writes it`);
-        eq(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), Object.keys(en), `${name}.json: the ids of en_GB.json`);
+        const actual = JSON.parse(fs.readFileSync(file, 'utf8'));
+        eq(actual, generated[`${name}.json`], `${file}: as tools/gen_rhmi.js writes it`);
+        eq(Object.keys(actual), Object.keys(en), `${name}.json: the ids of en_GB.json`);
     });
 });
 ['en_GB', 'en_US'].forEach((name) => eq(JSON.parse(fs.readFileSync(path.join(TREE, 'rhmiData', 'variantGroups', 'Common', 'texts', `${name}.json`), 'utf8')), en,
@@ -145,17 +176,27 @@ ok(!i18n.setHmiLanguage('CHINESISCH_SIMPLE'), 'the same language: no change');
 });
 
 /* ---- a word a language lacks: its English ---- */
-const de = all.find((l) => l.code === 'de');
-const kept = de.words['Check now'];
-delete de.words['Check now'];
-const LOCALES = require(path.join(SRC, 'locales.js'));
-const live = LOCALES.find((l) => l.code === 'de');
-const liveKept = live.words['Check now'];
-delete live.words['Check now'];
-i18n.setHmiLanguage('DEUTSCH');
-eq([i18n.t('Check now'), i18n.t('Cancel')], ['Check now', 'Abbrechen'], 'a missing word: English, the others translated');
-live.words['Check now'] = liveKept;
-de.words['Check now'] = kept;
+{
+    const dePath = path.join(locales.PKG_DIR, 'de.json');
+    const origRead = fs.readFileSync;
+    fs.readFileSync = function (file, enc) {
+        const out = origRead.apply(fs, arguments);
+        if (path.resolve(String(file)) === path.resolve(dePath)) {
+            const w = JSON.parse(out);
+            delete w['Check now'];
+            return JSON.stringify(w);
+        }
+        return out;
+    };
+    try {
+        i18n.setHmiLanguage('ENGLISCH__UK');
+        i18n.setHmiLanguage('DEUTSCH');
+        eq([i18n.t('Check now'), i18n.t('Cancel')], ['Check now', 'Abbrechen'], 'a missing word: English, the others translated');
+    } finally {
+        fs.readFileSync = origRead;
+        i18n.setHmiLanguage('ENGLISCH__UK');
+    }
+}
 
 /* ---- variants and the languages the drawn screens cannot show ---- */
 [['FLAEMISCH', 'nl'], ['KANTONESISCH_SIMPLE', 'zh-CN'], ['KANTONESISCH_TRADITIONELL', 'zh-TW'], ['PORTUGIESISCH__BR', 'pt-BR'],
@@ -176,19 +217,13 @@ eq(i18n.t('Cancel'), 'إلغاء', 'Arabic on the widget screens again');
 
 /* ---- the drawn keyboard: its keys say their words, and press what they are ---- */
 {
-    const { Recorder } = require(path.join(SRC, 'kit_record.js'));
-    const { frame, placement } = require(path.join(SRC, 'store_frame.js'));
+    const { placement } = require(path.join(SRC, 'store_frame.js'));
     const fixture = require('./fixture.js');
     const [, over] = fixture.screens().find((x) => x[0] === 'type-text');
     const p = placement(1796, 632);
     i18n.setHmiLanguage('DEUTSCH');
     i18n.useDrawn(true);
-    const drawnTexts = [];
-    const text = Recorder.prototype.text;
-    Recorder.prototype.text = function (str, ...rest) { drawnTexts.push(String(str)); return text.call(this, str, ...rest); };
-    const m = fixture.model(over);
-    const f = frame(m, { textScale: p.scale, focus: m.focus, scroll: {}, layout: p.layout });
-    Recorder.prototype.text = text;
+    const { frame: f, texts: drawnTexts } = fixture.capture(fixture.model(over), p);
     const keys = f.items.filter((it) => it.act && it.act.do === 'key').map((it) => it.act.key);
     ok(['Space', 'Delete', 'Shift'].every((k) => keys.indexOf(k) >= 0), 'German keyboard: Space, Delete and Shift press themselves');
     ok(['Leerzeichen', 'Löschen', 'Umschalt'].every((w) => drawnTexts.indexOf(w) >= 0), 'German keyboard: their German words drawn');
@@ -214,6 +249,10 @@ i18n.useDrawn(false);
 /* ---- the fonts ---- */
 i18n.setHmiLanguage('CHINESISCH_SIMPLE');
 const fonts = require(path.join(SRC, 'kit_fonts.js'));
+const files = require(path.join(FONT_TOOL, 'component.json')).files;
+eq(files.map((f) => f.path).sort(), ['LICENSES.txt'].concat(fs.readdirSync(path.join(FONT_TOOL, 'fonts')).map((n) => 'fonts/' + n)).sort(),
+    'every font goes in the font tool');
+eq(fs.readdirSync(path.join(TREE, 'fonts')).sort(), ['inter.bin', 'inter.json'], 'only the base font ships in the app');
 const { atlasId } = require(path.join(SRC, 'kit_record.js'));
 const inter = fonts.get('label', 28, 'Store');
 all.filter((l) => l.drawn !== false).forEach((l) => {
@@ -237,26 +276,68 @@ all.filter((l) => l.drawn !== false).forEach((l) => {
         eq(Array.from(v).filter((ch) => !f.glyphs[ch.codePointAt(0)]), [], `release/texts/${l.code}.json: ${id} ${k} drawn whole`);
     })));
 });
-// mgu-render's glyph texture (src/gfx.c gfx_atlas): two 1024-px columns of 4096 rows, shared by every app
-// and never emptied while it runs: Inter's atlases and any language's fit, and, uploaded in this order, those
-// of a change between two of the largest (Chinese, Japanese, Korean)
-const rows = (m) => (m.sizes || [].concat(...Object.keys(m.faces).map((k) => m.faces[k].sizes))).map((a) => a.atlasH);
+// A two-column height budget for Inter and language switches, independent of how
+// mgu-render packs atlases into pages at runtime.
+const interMeta = JSON.parse(fs.readFileSync(path.join(TREE, 'fonts', 'inter.json'), 'utf8'));
+const interByFace = {
+    regular: interMeta.faces.regular.sizes,
+    semibold: interMeta.faces.semibold.sizes
+};
+const rows = (m) => {
+    if (m.sizes) {
+        return m.sizes.map((a) => a.atlasH);
+    }
+    return [].concat(...Object.keys(m.faces).map((k) => m.faces[k].sizes.map((a) => {
+        const base = a.base ? interByFace[k].find((b) => b.size === a.size) : null;
+        return a.atlasH + (base ? base.atlasH : 0);
+    })));
+};
 const shelves = (heights) => heights.reduce((col, h) => {
     const c = col[0] <= col[1] ? 0 : 1;
     col[c] += h + 1;
     return col;
 }, [0, 0]);
-const interRows = rows(require(path.join(SRC, 'font_regular.js'))).concat(rows(require(path.join(SRC, 'font_semibold.js'))));
-const ownRows = (name) => rows(JSON.parse(fs.readFileSync(path.join(TREE, 'fonts', `${name}.json`), 'utf8')));
+const zlib = require('zlib');
+const rowCache = new Map();
+const ownRows = (name) => {
+    if (rowCache.has(name)) {
+        return rowCache.get(name);
+    }
+    const m = name === 'inter' ? interMeta : JSON.parse(fs.readFileSync(path.join(FONT_TOOL, 'fonts', `${name}.json`), 'utf8'));
+    const bin = fs.readFileSync(path.join(name === 'inter' ? TREE : FONT_TOOL, 'fonts', `${name}.bin`));
+    const atlases = m.sizes || [].concat(...Object.keys(m.faces).map((k) => m.faces[k].sizes));
+    let end = 0;
+    atlases.forEach((a) => {
+        eq(a.offset, end, `${name}.bin slice offset`);
+        ok(a.length > 0 && a.offset + a.length <= bin.length, `${name}.bin slice bounds`);
+        eq(zlib.inflateSync(bin.slice(a.offset, a.offset + a.length)).length, a.atlasW * a.atlasH, `${name}.bin slice inflates to atlas size`);
+        end += a.length;
+    });
+    eq(bin.length, end, `${name}.bin holds compressed alpha slices for every atlas`);
+    const heights = rows(m);
+    rowCache.set(name, heights);
+    return heights;
+};
 const langFonts = Array.from(new Set(all.map((l) => l.font).filter(Boolean)));
+const interRows = ownRows('inter');
 const CJK = ['chinese', 'chinese-tc', 'japanese', 'korean'];
 langFonts.forEach((a) => langFonts.filter((b) => b === a || (CJK.indexOf(a) >= 0 && CJK.indexOf(b) >= 0)).forEach((b) => {
     const col = shelves(interRows.concat(ownRows(a), a === b ? [] : ownRows(b)));
-    ok(Math.max(...col) <= 4096, `${a} then ${b}: Inter's and their atlases in the glyph texture (${col})`);
+    ok(Math.max(...col) <= 4096, `${a} then ${b}: Inter's and their atlases within 4096 rows (${col})`);
+    // Include fallback fonts for names in one or all of the other Inter scripts.
+    const OTHER = ['latin', 'cyrillic', 'greek', 'vietnamese'].filter((o) => o !== a && o !== b);
+    if (a === b) {
+        OTHER.forEach((o) => {
+            const one = shelves(interRows.concat(ownRows(a), ownRows(o)));
+            ok(Math.max(...one) <= 4096, `${a} and ${o}: within 4096 rows (${one})`);
+        });
+    }
+    const every = shelves(interRows.concat(ownRows(a), a === b ? [] : ownRows(b), ...OTHER.map(ownRows)));
+    ok(Math.max(...every) <= 2 * 4096, `${a} then ${b}, and ${OTHER.join(', ')}: within 8192 rows (${every})`);
 }));
 // every character of a Chinese, Japanese or Korean language's words in its sharp 40 px set (tools/bake_cjk.py)
 all.filter((l) => CJK.indexOf(l.font) >= 0).forEach((l) => {
-    const sharp = JSON.parse(fs.readFileSync(path.join(TREE, 'fonts', `${l.font}.json`), 'utf8')).sizes.find((a) => / ui@40@/.test(a.key));
+    const sharp = JSON.parse(fs.readFileSync(path.join(FONT_TOOL, 'fonts', `${l.font}.json`), 'utf8')).sizes.find((a) => / ui@40@/.test(a.key));
     ok(sharp, `${l.font}: a ui@40 atlas`);
     Object.keys(l.words).forEach((k) => eq(Array.from(l.words[k]).filter((ch) => !sharp.glyphs[ch.codePointAt(0)]), [],
         `${l.code}.json: "${l.words[k]}" in ${sharp.key}`));
@@ -307,6 +388,87 @@ ok(fonts.glyph(inter, '☃') === inter.glyphs[63], 'English: a character without
 i18n.setHmiLanguage('DEUTSCH');
 const deQuote = fonts.get('label', 28, 'Alex’s iPhone');
 ok(/latin/.test(deQuote.key) && fonts.glyph(deQuote, '’') === deQuote.glyphs[0x2019], 'German: the language font\'s own ’');
+// a name in letters neither Inter nor the language's font has (a network's, a source's): another Inter language font's
+const whole = (h, s) => {
+    i18n.setHmiLanguage(h);
+    ['label', 'bold'].forEach((fam) => [22, 30, 44].forEach((size) => {
+        const f = fonts.get(fam, size, s);
+        eq(Array.from(s).filter((ch) => !f.glyphs[ch.codePointAt(0)]), [], `${h}: "${s}" drawn whole at ${fam} ${size}`);
+    }));
+};
+whole('ENGLISCH__UK', 'Kaviareň Šťastie');
+whole('ENGLISCH__UK', 'Ďumbier ľadová ŕ ĺ ô');
+whole('ENGLISCH__UK', 'Кафе Wi-Fi');
+whole('ENGLISCH__UK', 'Καφέ Wi-Fi');
+whole('ENGLISCH__UK', 'Quán cà phê Đức');
+whole('RUSSISCH', 'Kaviareň Šťastie');
+whole('DEUTSCH', 'Кафе Wi-Fi');
+whole('CHINESISCH_SIMPLE', 'Kaviareň Šťastie');
+whole('JAPANISCH', 'Кафе Wi-Fi');
+i18n.setHmiLanguage('RUSSISCH');
+ok(/cyrillic/.test(fonts.get('label', 30, 'Обновить').key), 'Russian: its own words still in its own font');
+// names in several scripts on one screen: each keeps its font while the others are drawn
+const { atlasList } = require(path.join(SRC, 'kit_record.js'));
+[['ENGLISCH__UK', ['Kaviareň Šťastie', 'Кафе Wi-Fi', 'Καφέ Wi-Fi', 'Quán cà phê Đức']],
+    ['RUSSISCH', ['Kaviareň Šťastie', 'Обновить', 'Καφέ Wi-Fi']]].forEach(([h, names]) => {
+    i18n.setHmiLanguage(h);
+    const drawn = names.map((s) => {
+        const f = fonts.get('label', 30, s);
+        atlasId(f, 'label');
+        return f;
+    });
+    names.forEach((s, i) => {
+        ok(fonts.get('label', 30, s) === drawn[i], `${h}: "${s}" in the same atlas after the others`);
+        ok(atlasList.some((a) => a.f === drawn[i]), `${h}: "${s}"'s atlas still drawn with after the others`);
+    });
+});
 i18n.setHmiLanguage('ENGLISCH__UK');
+const sk = fonts.get('label', 30, 'Kaviareň');
+i18n.setHmiLanguage('SLOWAKISCH');
+ok(fonts.get('label', 30, 'Kaviareň') === sk, 'Slovak: the Latin font already in use for a name taken as the language\'s');
+i18n.setHmiLanguage('RUSSISCH');
+const skRu = fonts.get('label', 30, 'Kaviareň');
+i18n.setHmiLanguage('DEUTSCH');
+ok(fonts.get('label', 30, 'Kaviareň') === skRu, 'Russian, then German: the Latin font in use for a name taken as the language\'s');
+// a name with a character no font has (an emoji): its other letters still drawn
+[['ENGLISCH__UK', 'Kaviareň 🏠'], ['ENGLISCH__UK', 'Кафе ♥'], ['RUSSISCH', 'Kaviareň 🏠']].forEach(([h, s]) => {
+    i18n.setHmiLanguage(h);
+    const f = fonts.get('label', 30, s);
+    eq(Array.from(s).filter((ch) => !f.glyphs[ch.codePointAt(0)]), [Array.from(s).pop()], `${h}: "${s}" drawn but its last character`);
+});
+// a name in the language's own script with a letter only another font has: its own script kept
+[['JAPANISCH', '東京 Škoda'], ['CHINESISCH_SIMPLE', '北京咖啡馆 Plzeň']].forEach(([h, s]) => {
+    i18n.setHmiLanguage(h);
+    const f = fonts.get('label', 30, s);
+    ok(Array.from(s).filter((ch) => /\p{Script=Han}/u.test(ch)).every((ch) => f.glyphs[ch.codePointAt(0)]),
+        `${h}: "${s}" keeps its own script`);
+});
+// a name no one font draws whole (two scripts): each part with a font that has it, all but what no font has
+const inParts = (h, s, none) => {
+    i18n.setHmiLanguage(h);
+    ['label', 'bold'].forEach((fam) => [22, 30, 44].forEach((size) => {
+        const rs = fonts.runs(fam, size, s);
+        let from = 0;
+        const lost = [];
+        rs.forEach(({ f, end }) => {
+            Array.from(s.slice(from, end)).forEach((ch) => { if (!f.glyphs[ch.codePointAt(0)]) lost.push(ch); });
+            from = end;
+        });
+        eq(from, s.length, `${h}: all of "${s}" covered at ${fam} ${size}`);
+        eq(lost, none, `${h}: "${s}" drawn in ${rs.length} part(s) at ${fam} ${size}`);
+    }));
+};
+inParts('ENGLISCH__UK', 'Кафе Šťastie', []);
+inParts('RUSSISCH', 'Кафе Šťastie', []);
+inParts('DEUTSCH', 'Phở Кафе', []);
+inParts('JAPANISCH', '東京 Škoda', []);
+inParts('CHINESISCH_SIMPLE', '北京咖啡馆 Plzeň', []);
+inParts('ENGLISCH__UK', 'Καφέ Кафе 🏠', ['🏠']);
+i18n.setHmiLanguage('ENGLISCH__UK');
+ok(fonts.runs('label', 30, 'Kaviareň Šťastie').length === 1, 'English: a name one font draws whole in one part');
+ok(fonts.runs('label', 30, 'Store')[0].f === inter, 'English: Inter for a name in its letters');
+ok(fonts.get('label', 28, 'Home 🏠') === inter, 'English: Inter for a name whose only other character no font has');
+ok(fonts.get('label', 28, 'Alex’s iPhone') === inter, 'English: Inter for ’ (drawn plain)');
+ok(fonts.get('label', 28, 'Store') === inter, 'English: Inter after a name in another font');
 
 console.log(`i18n: ${all.length} locale(s), ${used.size} words, ${checks} checks pass`);

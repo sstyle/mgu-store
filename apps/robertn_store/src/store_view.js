@@ -3,11 +3,9 @@ const i18n = require('./i18n.js');
 
 const tr = i18n.t;
 /**
- * The Store's texts, from mgu-updater's state (native/mgu-updater/js/updater.js
- * state()): the status line, each row's second column, what a press on a
- * row does, and the Sources, Accounts, sign-in and Phone access pages. No I/O, so
- * tools/test_view.js runs it offline. A field an older updater does not
- * report hides what depends on it.
+ * The Store derives its labels and row actions from the updater's state()
+ * in go/updater.go. Missing fields hide the controls that depend on them.
+ * tools/test_view.js exercises these functions offline.
  */
 
 const PHASE = { download: 'Downloading', verify: 'Verifying', build: 'Building', install: 'Installing',
@@ -77,14 +75,9 @@ function listed(row) {
     return row.compat !== 'no' || !!row.installed;
 }
 
-/* An app install queued for the next start (iDrive 8: MainApp takes it
- * only then): the updater reports it pending (nextStart "install", an
- * updater before 0.8.2 reports no nextStart: an app pending a restart that
- * would update) while the car still lists the old version, or none. Not
- * offered again. */
+/* MainApp can keep listing the old version until the next start. */
 function startPending(row) {
-    return row.nextStart !== undefined ? row.nextStart === 'install'
-        : !!row.pendingReboot && row.kind === 'app' && (row.status === 'update' || row.status === 'available');
+    return row.nextStart === 'install';
 }
 
 /* Where a source's components come from, as their rows show it: a GitHub
@@ -105,32 +98,94 @@ function sourceAuthor(src) {
  * title and the same author from another source (one owner's two repos'
  * DOOM). '' for a row of no known source. */
 function sourceNames(rows, sources) {
-    const of = (r) => (r && r.source && (sources || []).find((s) => s.id === r.source)) || null;
-    const author = (r) => (of(r) ? sourceAuthor(of(r)) : '');
+    const byId = Object.create(null);
+    const authors = Object.create(null);
+    if (sources) {
+        for (let i = 0; i < sources.length; i++) {
+            const s = sources[i];
+            byId[s.id] = s;
+            authors[s.id] = sourceAuthor(s);
+        }
+    }
     return (r) => {
-        const s = of(r);
+        const s = r && r.source && byId[r.source];
         if (!s) {
             return '';
         }
-        const twin = (rows || []).some((o) => o !== r && o.title === r.title && o.source !== r.source && author(o) === author(r));
-        return twin && !(s.usb || s.type === 'usb') ? String(s.label || s.id).replace(/^https:\/\//, '') : author(r);
+        const a = authors[s.id];
+        const twin = (rows || []).some((o) => o !== r && o.title === r.title && o.source !== r.source && authors[o.source] === a);
+        return twin && !(s.usb || s.type === 'usb') ? String(s.label || s.id).replace(/^https:\/\//, '') : a;
     };
 }
 
 /* The updater's state with each component's title and description in the
  * display language (its catalog "texts", src/i18n.js text). */
 function localized(st) {
-    if (!st || !Array.isArray(st.components) || !st.components.some((c) => c && c.texts)) {
+    const offers = st && Array.isArray(st.offers) && st.offers.some((o) => o && o.texts);
+    if (!st || !Array.isArray(st.components) || (!st.components.some((c) => c && c.texts) && !offers)) {
         return st;
     }
     return Object.assign({}, st, { components: st.components.map((c) => (c && c.texts
-        ? Object.assign({}, c, { title: i18n.text(c, 'title'), description: i18n.text(c, 'description') }) : c)) });
+        ? Object.assign({}, c, { title: i18n.text(c, 'title'), description: i18n.text(c, 'description') }) : c)) },
+    offers ? { offers: st.offers.map((o) => (o && o.texts ? Object.assign({}, o, { title: i18n.text(o, 'title'),
+        description: i18n.text(o, 'description'), status: i18n.text(o, 'status') || null }) : o)) } : {});
+}
+
+/* ---- offers and codes ---- */
+
+/* The offers the Store lists (an updater's state.offers): not one for
+ * another head unit only. */
+function offersOf(st) {
+    return (st && Array.isArray(st.offers) ? st.offers : []).filter((o) => o && o.compat !== 'no');
+}
+
+/* An offer page's offer ({ source, id }): its source's, else (another source's
+ * now shows for the id) the one of that id. */
+function offerFor(offers, page) {
+    return offers.find((o) => o.source === page.source && o.id === page.id) || offers.find((o) => o.id === page.id) || null;
+}
+
+/* The component in an offer page's place (a code unlocked it, or a source
+ * lists it): its source's row of that id, else any listed row of it. */
+function componentFor(rows, page) {
+    const of = (c) => (c.listedId || c.id) === page.id;
+    return rows.find((c) => c.source === page.source && of(c)) || rows.filter(listed).find(of) || null;
+}
+
+/* A code as the Store shows it: its last 4 characters. */
+function codeLabel(code) {
+    return `····${code.last4}`;
+}
+
+/* What its source said of a code: its status, Not accepted when it
+ * refuses it. */
+function codeState(code) {
+    if (code.ok === false) {
+        return tr("Not accepted");
+    }
+    return code.status || (code.ok ? tr("Accepted") : '');
+}
+
+/* A code's progress or refusal, above Enter licence code and Add licence code. */
+function codeMessage(m) {
+    switch (m.kind) {
+    case 'checking': return tr("Checking licence code");
+    case 'added': return tr("Licence code added");
+    case 'invalid': return tr("A licence code is 4 to 64 letters, digits or -");
+    case 'speller': return tr("Text entry failed: {0}", m.error);
+    case 'refused': return tr("Add licence code failed: {0}", m.error);
+    case 'remove-refused': return tr("{0} failed: {1}", tr("Remove"), m.error);
+    default: return '';
+    }
 }
 
 /* The components, each titled with its source's name (sourceNames). */
 function withSources(rows, sources) {
     const name = sourceNames(rows, sources);
-    return (rows || []).map((r) => (name(r) ? Object.assign({}, r, { title: `${r.title} (${name(r)})` }) : r));
+    return (rows || []).map((r) => {
+        const source = name(r);
+        return source ? Object.assign({}, r, { title: `${r.title} (${source})` }) : r;
+    });
 }
 
 /* The second column of a component's row. */
@@ -220,6 +275,10 @@ function undoable(row, busy) {
         !row.nextStart && !(busy && busy.id === row.id);
 }
 
+function hasUpdate(row) {
+    return row.status === 'update' && !notForUnit(row) && !row.blocked && !startPending(row);
+}
+
 /* The second column of the start screen's Apps and Head-unit tools rows,
  * for the catalog rows of that kind: the running install, a failure, or
  * how many updates there are. */
@@ -231,14 +290,26 @@ function groupState(rows, busy) {
     if (rows.some((r) => r.error)) {
         return tr("Failed");
     }
-    const updates = rows.filter((r) => r.status === 'update' && !notForUnit(r) && !r.blocked && !startPending(r)).length;
+    const updates = rows.filter(hasUpdate).length;
     return updates ? (updates > 1 ? tr('{0} updates', updates) : tr('{0} update', updates)) : '';
+}
+
+function capacityWarning(c) {
+    if (c && c.system && (c.system.lowSpace || c.system.lowFiles)) {
+        return tr("System") + ' · ' + (c.system.lowSpace ? tr("Low storage") : tr("Few file slots"));
+    }
+    if (c && c.lowSpace) return tr("Low storage");
+    if (c && c.lowFiles) return tr("Few file slots");
+    if (c && c.uids && c.uids.free === 0) return tr("No free app IDs");
+    return '';
 }
 
 /* The start screen's status line. Unreachable, the updater has either run
  * since this Store was installed (it left its secret here: secret true) or
- * not yet, which after the first install over SSH is until the next start. */
-function statusLine(st, connected, secret) {
+ * not yet, which after the first install over SSH is until the next start.
+ * restartNote: why the last Restart head unit was not sent or refused, when
+ * the updater's rebootError does not say. */
+function statusLine(st, connected, secret, restartNote) {
     if (!connected) {
         return secret ? tr("Updater not running") : tr("Restart the head unit to finish setup");
     }
@@ -255,8 +326,8 @@ function statusLine(st, connected, secret) {
     if (failed && !st.busy) {
         return `${failed.title}: ${failed.error}`;
     }
-    if (st.rebootError && !st.busy) {
-        return tr("Restart failed: {0}", st.rebootError);
+    if ((st.rebootError || restartNote) && !st.busy) {
+        return tr("Restart failed: {0}", st.rebootError || restartNote);
     }
     if (st.mainappGuard) {
         return tr("Restart head unit to install apps");
@@ -265,6 +336,8 @@ function statusLine(st, connected, secret) {
     if (hidden) {
         return tr("Restart head unit to show {0}", hidden.title);
     }
+    const warning = capacityWarning(st.capacity);
+    if (warning) return warning;
     if (st.catalog.checking) {
         return tr("Checking for updates");
     }
@@ -275,13 +348,24 @@ function statusLine(st, connected, secret) {
     if (st.catalog.error) {
         return tr("Check failed: {0}", st.catalog.error);
     }
-    const updates = st.components.filter((c) => c.status === 'update' && !notForUnit(c) && !c.blocked && !startPending(c)).length;
+    const updates = st.components.filter(hasUpdate).length;
     return `${updates ? (updates > 1 ? tr('{0} updates', updates) : tr('{0} update', updates)) : tr("Up to date")}, ${checked}`;
 }
 
 /* ---- sources ---- */
 
 const SOURCE_STATE = { checking: 'Checking', error: 'Error', 'auth-needed': 'Sign in', offline: 'Offline' };
+
+function repositories(sources) {
+    const seen = new Set();
+    return (Array.isArray(sources) ? sources : []).filter((s) => {
+        if (!s || s.usb || s.type === 'usb' || typeof s.id !== 'string' || !s.id || seen.has(s.id)) {
+            return false;
+        }
+        seen.add(s.id);
+        return true;
+    });
+}
 
 function sourceLabel(src) {
     return src.label || src.id;
@@ -442,18 +526,18 @@ function parseSource(text) {
     return HTTPS.test(url) && url.length <= 2048 ? { type: 'https', url } : null;
 }
 
-/* What a GitHub repo can be added on, from the updater's source-probe
- * answer, in the order offered: Releases, Tags (each only when the repo has
- * them), then its branches as the updater orders them (main, master, the
- * default branch, the rest). Each: { label, sub, channel }. */
-function pickOptions(probe) {
+/* The updater orders the branches (main, master, default, the rest). */
+function pickOptions(probe, showBranches) {
     if (!probe || probe.status !== 'ok') {
         return [];
     }
+    const branches = (Array.isArray(probe.branches) ? probe.branches : []).filter((b) => branchName(b) === b);
+    if (showBranches) {
+        return branches.map((b) => ({ label: b, sub: b === probe.defaultBranch ? tr("Default branch") : tr("Branch"), channel: `branch:${b}` }));
+    }
     return (probe.releases ? [{ label: tr("Releases"), sub: '', channel: 'releases' }] : [])
         .concat(probe.tags ? [{ label: tr("Tags"), sub: '', channel: 'tags' }] : [])
-        .concat((Array.isArray(probe.branches) ? probe.branches : []).filter((b) => branchName(b) === b)
-            .map((b) => ({ label: b, sub: b === probe.defaultBranch ? tr("Default branch") : tr("Branch"), channel: `branch:${b}` })));
+        .concat(branches.length ? [{ label: tr("Branch"), sub: '', channel: 'branch' }] : []);
 }
 
 /* The repo picker's status: '' once there is something to pick. */
@@ -470,9 +554,7 @@ function probeStatus(probe) {
     }
 }
 
-/* Why text is not a proxy address the updater takes (its tunnel.js parse:
- * http:// or socks5://, a host, an optional port and user name and
- * password, nothing after them); null when it is one. */
+/* Match parseProxy in go/tunnel.go so the Store can flag invalid addresses before sending them. */
 function proxyUrlError(text) {
     const m = /^(?:http|socks5h?):\/\/(?:([^\s@/?#]*)@)?(\[[0-9a-f:.]+\]|[^\s:@/?#[\]]+)(?::(\d{1,5}))?\/?$/i.exec(String(text || '').trim());
     // a % in a user name or password starts an escape (%40 for @)
@@ -499,13 +581,15 @@ function neededBy(msg) {
     return m ? m[1] : null;
 }
 
-/* Why the updater refused a Remove (note: { error, by: the id of the
- * component that needs it, when known }), for the component's page:
- * "Needed by <its title in rows>", else the refusal as it is. */
-function removeRefusal(note, rows) {
-    const title = neededBy(note.error);
+/* Why a Remove or Undo update failed (note: { op: 'uninstall' or
+ * 'rollback', error, by: the id of the component that needs it, when
+ * known }), for the component's page: "Needed by <its title in rows>", else
+ * the action and the reason. */
+function actionRefusal(note, rows) {
+    const title = note.op === 'uninstall' && neededBy(note.error);
     const by = title && note.by && rows.find((r) => r.id === note.by);
-    return title ? tr("Needed by {0}", by ? by.title : title) : String(note.error);
+    return title ? tr("Needed by {0}", by ? by.title : title)
+        : tr("{0} failed: {1}", note.op === 'rollback' ? tr("Undo update") : tr("Remove"), String(note.error));
 }
 
 /* The Sources page's status line. */
@@ -519,6 +603,6 @@ function sourcesMessage(m) {
     }
 }
 
-module.exports = { setClusterTime, clock, setupable, proxyUrlError, localized, listed, startPending, sourceAuthor, sourceNames, withSources, removable, requiredAlone, undoable, hmiNames, notForUnit, parseSource, pickOptions, probeStatus, neededBy, removeRefusal, sourcesMessage, tokenMessage, PHASE, percent, rowState, rowAction, groupState, statusLine, sourceLabel, sourceState,
+module.exports = { offersOf, offerFor, componentFor, codeLabel, codeState, codeMessage, setClusterTime, clock, setupable, proxyUrlError, localized, listed, hasUpdate, startPending, sourceAuthor, sourceNames, withSources, removable, requiredAlone, undoable, hmiNames, notForUnit, parseSource, pickOptions, probeStatus, neededBy, actionRefusal, sourcesMessage, tokenMessage, PHASE, percent, rowState, rowAction, groupState, capacityWarning, statusLine, repositories, sourceLabel, sourceState,
     sourcesState, sourceActions, sourceChannel, sourceAccount, tokenLabel, tokenState, tokenSources, accountsState, loginStatus, loginCode,
     phoneState, phoneAddress };

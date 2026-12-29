@@ -1,6 +1,6 @@
 'use strict';
 /**
- * The updater's own uids (js/uids.js), on the unit's Node (8.16.2), as root:
+ * The updater's own uids (go/uids.go, through the test build: make test-target), on the unit's Node (8.16.2), as root:
  *   docker run --rm -v "$PWD:/w:ro" -w /w node:8.16.2-stretch node test/test_uids.js
  * Each case is a fixture unit: /etc, /proc, MainApp's config, the OAP root
  * and the uplink's folder under a temp folder.
@@ -9,7 +9,38 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cp = require('child_process');
-const { ServiceUids, retireOld } = require('../js/uids');
+const mkdirp = require('./mkdirp');
+
+const BIN = path.join(__dirname, '..', 'build', 'test', 'mgu-updaterd');
+
+/* The updater's uids for conf, as an updater started with the conf given
+ * here picks them: ensure() writes them into conf, returns the roles moved. */
+class ServiceUids {
+    constructor(conf, log) {
+        this.conf = conf;
+        this.init = JSON.parse(JSON.stringify(conf));
+        this.log = log || (() => {});
+    }
+
+    ensure() {
+        const r = JSON.parse(cp.execFileSync(BIN, ['test-uids', JSON.stringify({ init: this.init, conf: this.conf, started: !!this.started })],
+            { encoding: 'utf8' }));
+        this.started = true;
+        Object.keys(this.conf).forEach((k) => {
+            if (!(k in r.conf)) {
+                delete this.conf[k];
+            }
+        });
+        Object.assign(this.conf, r.conf);
+        r.said.forEach((l) => this.log(l));
+        return r.changed;
+    }
+}
+
+function retireOld(conf, role, freeUids) {
+    cp.execFileSync(BIN, ['test-retire', JSON.stringify({ conf, role, free: freeUids })]);
+    return Promise.resolve();
+}
 
 let failures = 0;
 const later = [];
@@ -23,13 +54,6 @@ function ok(name, cond, detail) {
 function write(file, text) {
     mkdirp(path.dirname(file));
     fs.writeFileSync(file, text);
-}
-
-function mkdirp(dir) {
-    if (!fs.existsSync(dir)) {
-        mkdirp(path.dirname(dir));
-        fs.mkdirSync(dir);
-    }
 }
 
 function read(file) {
@@ -96,7 +120,10 @@ const dropIn = (u) => read(u.p('opt/mgu-uplink/uids.d/mgu-updater'));
         c.build_uid === '12707' && c.fetch_uid === '12708' && c.web_uid === '12709', JSON.stringify(c));
     ok('pick: build and fetch gids are their uids, web\'s is socket_group\'s',
         c.build_gid === '12707' && c.fetch_gid === '12708' && c.web_gid === '12202', JSON.stringify(c));
-    ok('pick: kept in state_dir/uids.json', JSON.stringify(stateOf(u)) === '{"build":12707,"fetch":12708,"web":12709}');
+    ok('pick: a uid for each build that runs beside another', c.build2_uid === '12710' && c.build2_gid === '12710' &&
+        c.build3_uid === '12711' && c.build3_gid === '12711', JSON.stringify(c));
+    ok('pick: kept in state_dir/uids.json',
+        JSON.stringify(stateOf(u)) === '{"build":12707,"fetch":12708,"web":12709,"build2":12710,"build3":12711}');
     ok('pick: the first pick changes nothing that used another', changed.length === 0, JSON.stringify(changed));
     ok('pick: the fetch uid goes to internet-uids and the uplink\'s drop-in',
         read(path.join(c.state_dir, 'internet-uids')) === '12708\n' && dropIn(u) === '12708\n', dropIn(u));
@@ -157,7 +184,7 @@ const dropIn = (u) => read(u.p('opt/mgu-uplink/uids.d/mgu-updater'));
     fs.symlinkSync(v.p('opt/mgu-uplink/versions/0.5.3/mgu-uplink'), v.p('proc/41/exe'));
     const changed = uids.ensure();
     ok('old uplink: once a newer one runs, fetch is picked and 12990 retired',
-        roles(changed) === 'fetch' && changed[0].from === 12990 && v.conf.fetch_uid === '12708' && dropIn(v) === '12708\n',
+        roles(changed) === 'fetch' && changed[0].from === 12990 && v.conf.fetch_uid === '12710' && dropIn(v) === '12710\n',
         JSON.stringify([changed, v.conf]));
 }
 
@@ -201,7 +228,7 @@ const dropIn = (u) => read(u.p('opt/mgu-uplink/uids.d/mgu-updater'));
         read(path.join(u.conf.state_dir, 'internet-uids')) === `${after.fetch}\n` && dropIn(u) === `${after.fetch}\n`);
     ok('re-pick: another component\'s drop-in is left alone', read(u.p('opt/mgu-uplink/uids.d/net-tool')) === `${before.fetch}\n`);
     if (process.getuid() === 0) {
-        later.push(() => retireOld(u.conf, 'fetch', () => false).then(() => {
+        later.push(() => retireOld(u.conf, 'fetch', []).then(() => {
             ok('retire: a download folder the old fetch uid left is removed as it, not chowned',
                 !fs.existsSync(left) && fs.statSync('/etc/hostname').uid === 0);
             ok('retire: the current build uid\'s folders are left to the build cleanup', fs.existsSync(path.join(build, 'repo', 'f')));
@@ -270,7 +297,7 @@ if (process.getuid() === 0) {
             }
         };
         return new Promise((r) => setTimeout(r, 200))
-            .then(() => retireOld(u.conf, 'build', (uid) => uid === 13101))
+            .then(() => retireOld(u.conf, 'build', [13101]))
             .then(() => new Promise((r) => setTimeout(r, 300)))
             .then(() => {
                 ok('retire: a build folder of an old build uid is removed, and the root folder holding it',
@@ -285,4 +312,7 @@ if (process.getuid() === 0) {
 later.reduce((p, f) => p.then(f), Promise.resolve()).then(() => {
     console.log(failures ? `${failures} failed` : 'all passed');
     process.exitCode = failures ? 1 : 0;
+}).catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
 });

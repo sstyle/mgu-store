@@ -6,17 +6,14 @@
  *
  *   decodeAsync(buf, cb)  inflates as a stream and stops once the data passes the size the header promises, so a
  *                         hostile file can't eat the memory on any node - for pictures from outside the app
- *   decode(buf)           synchronous; bounded the same way where node has maxOutputLength (node 12.19+, the PC),
- *                         unbounded on node 8 - there only for pictures the app ships itself
  *   fit(img, max)         box-filter a picture down so neither side is over max px (memory per picture stays small)
+ *   size(buf, max)        fitted { w, h } from the header alone, or null for unsupported headers
  */
 const zlib = require('zlib');
 
 const MAX = 1024;
 const SIG = '89504e470d0a1a0a';
 const CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
-// does this node honour maxOutputLength? (node 8 ignores the option and inflates the 2 bytes)
-const BOUNDED = (() => { try { zlib.inflateSync(zlib.deflateSync(Buffer.alloc(2)), { maxOutputLength: 1 }); return false; } catch (e) { return true; } })();
 
 /** Chunks and header -> what the pixel step needs; size = bytes the inflated data must have. */
 function parse(buf) {
@@ -91,15 +88,6 @@ function pixels(p, raw) {
     return { w, h, data: out };
 }
 
-function decode(buf) {
-    const p = parse(buf);
-    let raw;
-    try { raw = zlib.inflateSync(p.z, BOUNDED ? { maxOutputLength: p.size } : {}); } catch (e) {
-        throw new Error(e instanceof RangeError ? 'png: image data larger than the header says' : `png: ${e.message}`);
-    }
-    return pixels(p, raw);
-}
-
 function decodeAsync(buf, cb) {
     let p;
     try { p = parse(buf); } catch (e) { setImmediate(cb, e); return; }
@@ -120,11 +108,28 @@ function decodeAsync(buf, cb) {
     inf.end(p.z);
 }
 
+function fitted(w, h, max) {
+    const k = max / Math.max(w, h);
+    return k >= 1 ? { w, h } : { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
+}
+
+function size(buf, max) {
+    if (!Buffer.isBuffer(buf) || buf.length < 33 || buf.toString('hex', 0, 8) !== SIG || buf.toString('latin1', 12, 16) !== 'IHDR') {
+        return null;
+    }
+    const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20), depth = buf[24], type = buf[25];
+    if (!(w >= 1 && w <= MAX && h >= 1 && h <= MAX) || buf[28] !== 0 || !CHANNELS[type] ||
+        !(depth === 8 || (type === 3 && (depth === 1 || depth === 2 || depth === 4)))) {
+        return null;
+    }
+    return fitted(w, h, max);
+}
+
 // ponytail: whole-pixel boxes (no fractional weights) - plenty for icons going down 2-8x
 function fit(img, max) {
-    const { w, h, data } = img, k = max / Math.max(w, h);
-    if (k >= 1) return img;
-    const nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k)), out = new Uint8Array(nw * nh * 4);
+    const { w, h, data } = img, { w: nw, h: nh } = fitted(w, h, max);
+    if (nw === w && nh === h) return img;
+    const out = new Uint8Array(nw * nh * 4);
     for (let y = 0; y < nh; y++) {
         const y0 = Math.floor((y * h) / nh), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / nh));
         for (let x = 0; x < nw; x++) {
@@ -144,4 +149,4 @@ function fit(img, max) {
     return { w: nw, h: nh, data: out };
 }
 
-module.exports = { decode, decodeAsync, fit, MAX, BOUNDED };
+module.exports = { decodeAsync, fit, size, MAX };

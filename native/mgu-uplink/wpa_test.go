@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -24,11 +25,52 @@ const fakeRfkillEnv = "MGU_UPLINK_FAKE_RFKILL"
 // fakeNoFreqEnv: set, the fake wpa_supplicant refuses a freq_list.
 const fakeNoFreqEnv = "MGU_UPLINK_FAKE_NOFREQ"
 
+// fakeLogEnv: a file the fake wpa_supplicant appends each request's
+// command to, one a line.
+const fakeLogEnv = "MGU_UPLINK_FAKE_LOG"
+
+// fakeMuteEnv: a file; while it exists the fake wpa_supplicant leaves
+// STATUS unanswered.
+const fakeMuteEnv = "MGU_UPLINK_FAKE_MUTE"
+
 func TestMain(m *testing.M) {
 	if scan := os.Getenv(fakeWPAEnv); scan != "" && len(os.Args) > 1 && os.Args[1] == "-i" {
 		os.Exit(fakeWPA(scan, os.Args[1:]))
 	}
 	os.Exit(m.Run())
+}
+
+func TestWPASymbolVersions(t *testing.T) {
+	const check = `
+readelf() {
+	echo 'Class: ELF64
+Machine: X86-64
+Requesting program interpreter: /lib/ld-linux-x86-64.so.2]
+Shared library: [libc.so.6]'
+}
+objdump() {
+	echo "$symbols"
+	return "$status"
+}
+. wpa/check.sh`
+	const good = "0000000000000000 DF *UND* 0000000000000000 (GLIBC_2.27) foo\n"
+	for _, tc := range []struct {
+		symbols, status, failure string
+	}{
+		{good + "0000000000000000 DF *UND* 0000000000000000 (OPENSSL_1_1_0) bar", "0", ""},
+		{good + "0000000000000000 DF *UND* 0000000000000000 (GLIBC_2.28) bar", "0", "needs GLIBC_2.28"},
+		{good + "0000000000000000 DF *UND* 0000000000000000 (OPENSSL_3.0.0) bar", "0", "needs OPENSSL_3.0.0"},
+		{good + "0000000000000000 g DO .bss 0000000000000008 libnl_3_2_30 bar", "0", "needs libnl_3_2_30"},
+		{"0000000000000000 DF *UND* 0000000000000000 foo", "0", "no symbol versions"},
+		{good, "1", "cannot read dynamic symbols"},
+	} {
+		cmd := exec.Command("sh", "-c", check, "sh", "wpa/check.sh")
+		cmd.Env = append(os.Environ(), "symbols="+tc.symbols, "status="+tc.status)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != (tc.failure == "") || !strings.Contains(string(out), tc.failure) {
+			t.Errorf("objdump %q (status %s): got %s %v, want %q", tc.symbols, tc.status, out, err, tc.failure)
+		}
+	}
 }
 
 func TestParseScan(t *testing.T) {
@@ -38,7 +80,7 @@ func TestParseScan(t *testing.T) {
 		"aa:aa:aa:aa:aa:aa\t2437\t-80\t[WPA2-PSK-CCMP][ESS]\tiPhone - Mario\n" +
 		"bb:bb:bb:bb:bb:bb\t2412\t-70\t[ESS]\tCafe\\x20Free\n" +
 		"cc:cc:cc:cc:cc:cc\t2412\t-50\t[ESS]\t\n"
-	n := parseScan(r)
+	n, _ := bestNetworksWithBands(parseScanRows(r))
 	if len(n) != 3 || n[0].SSID != "MHD ENET 7777" || n[1].SSID != "iPhone - Mario" || n[1].Signal != -36 {
 		t.Fatalf("scan: %+v", n)
 	}
@@ -50,8 +92,60 @@ func TestParseScan(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		fmt.Fprintf(&many, "aa:aa:aa:aa:aa:%02x\t2412\t-%d\t[ESS]\tnet%d\n", i, 40+i, i)
 	}
-	if n := parseScan(many.String()); len(n) != maxNetworks || n[0].SSID != "net0" {
-		t.Fatalf("%d networks, first %+v", len(n), n[0])
+	n, bands := bestNetworksWithBands(parseScanRows(many.String()))
+	if len(n) != maxNetworks || n[0].SSID != "net0" || bands["net29"] != bit24 {
+		t.Fatalf("truncated scan: %+v, bands %v", n, bands)
+	}
+}
+
+// failWatch takes the join's failure from the supplicant's printed events,
+// across writes that split lines; a wrong password outlasts a later
+// rejection, and a reset forgets it.
+func TestFailWatch(t *testing.T) {
+	var w failWatch
+	feed := func(s string) {
+		for len(s) > 0 { // in pieces of 7 bytes, as a pipe may hand them over
+			n := min(7, len(s))
+			w.Write([]byte(s[:n]))
+			s = s[n:]
+		}
+	}
+	feed("wlan1: SME: Trying to authenticate with da:e3:ec:6d:66:02 (SSID='iPhone' freq=2462 MHz)\n" +
+		"nl80211: MGU: connect event (cmd=46) in SME mode: status=32768 associated=0 bssid=da:e3:ec:6d:66:02\n" +
+		"wlan1: CTRL-EVENT-ASSOC-REJECT bssid=da:e3:ec:6d:66:02 status_code=32768\n" +
+		"wlan1: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"iPhone\" auth_failures=1 duration=10 reason=CONN_FAILED\n")
+	if got := w.get(); got != "association rejected, status 32768" {
+		t.Fatalf("rejected: %q", got)
+	}
+	for line, want := range map[string]string{
+		"wlan1: CTRL-EVENT-ASSOC-REJECT bssid=da:e3:ec:6d:66:02 status_code=1 timeout\n":                      "association timed out",
+		"wlan1: CTRL-EVENT-AUTH-REJECT da:e3:ec:6d:66:02 auth_type=0 auth_transaction=2 status_code=17 ie=\n": "authentication rejected, status 17",
+	} {
+		w.reset()
+		feed(line)
+		if got := w.get(); got != want {
+			t.Fatalf("%q: %q", line, got)
+		}
+	}
+	w.reset()
+	feed("wlan1: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"reason=WRONG_KEY\" auth_failures=1 duration=10 reason=CONN_FAILED\n" +
+		"wlan1: SME: Trying to authenticate with 0a:3c:ff:5b:bc:a7 (SSID='CTRL-EVENT-ASSOC-REJECT status_code=5' freq=2437 MHz)\n")
+	if got := w.get(); got != "" {
+		t.Fatalf("a name is no reason: %q", got)
+	}
+	feed("wlan1: CTRL-EVENT-ASSOC-REJECT status_code=12\n")
+	if got := w.get(); got != "association rejected, status 12" {
+		t.Fatalf("rejected without a bssid: %q", got)
+	}
+	w.reset()
+	feed("wlan1: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"Home\" auth_failures=1 duration=10 reason=WRONG_KEY\n" +
+		"wlan1: CTRL-EVENT-ASSOC-REJECT bssid=0a:3c:ff:5b:bc:a7 status_code=17\n")
+	if got := w.get(); got != wrongPassword {
+		t.Fatalf("wrong password then rejected: %q", got)
+	}
+	w.reset()
+	if got := w.get(); got != "" {
+		t.Fatalf("after reset: %q", got)
 	}
 }
 
@@ -171,9 +265,6 @@ func TestStockUsers(t *testing.T) {
 	}
 }
 
-// Only a wpa_supplicant with our config is ours, under its own name (mgu-wpa)
-// or the stock one; one on the interface with another config is someone
-// else's; one on another interface is not seen.
 func TestSupplicants(t *testing.T) {
 	proc := t.TempDir()
 	conf := "/var/opt/mgu-uplink/wifi/wpa.conf"
@@ -182,13 +273,61 @@ func TestSupplicants(t *testing.T) {
 		"102": {"/usr/sbin/wpa_supplicant_nxp", "-iwlan1", "-c/etc/wpa.conf"},
 		"103": {"/usr/sbin/wpa_supplicant_nxp", "-iwfd0", "-Dnl80211"},
 		"104": {"/bin/sleep", "-i", "wlan1"},
-		"105": {"/var/opt/mgu-uplink/current/mgu-wpa", "-i", "wlan1", "-D", "nl80211", "-c", conf},
+		"105": {"/var/opt/mgu-uplink/current/mgu-wpa", "-i", "wlan1", "-D", "nl80211", "-c" + conf},
+		"106": {"mgu-wpa", "-f", conf},
+		"107": {"mgu-wpa", "-c" + conf + ".bak"},
 	} {
 		writeFile(t, filepath.Join(proc, pid, "cmdline"), strings.Join(args, "\x00")+"\x00")
 	}
-	got := supplicants(proc, "wlan1", conf)
-	if len(got) != 3 || !got[101] || got[102] || !got[105] {
+	got := ownSupplicants(proc, conf)
+	if !slices.Equal(got, []int{101, 105}) {
 		t.Fatalf("supplicants %v", got)
+	}
+}
+
+func TestSupplicantTickReuseAndBuf(t *testing.T) {
+	scan := filepath.Join(t.TempDir(), "scan")
+	writeScan(t, scan, "40:d6:3c:68:0c:b7\t2437\t-60\t[WPA2-PSK-CCMP][ESS]\tHome\trightpass1")
+	p, _, _ := testProvider(t, scan)
+	if err := p.mgu.ensure(p.proc); err != nil {
+		t.Fatal(err)
+	}
+	defer p.mgu.stop()
+	for end := time.Now().Add(3 * time.Second); !p.mgu.ready() && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	}
+	if err := p.mgu.join("Home", "rightpass1", false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	end := p.mgu.beginTick()
+	ws := p.mgu.status()
+	p.mgu.mu.Lock()
+	buf := p.mgu.buf
+	p.mgu.mu.Unlock()
+	if ws["wpa_state"] != "COMPLETED" || len(buf) == 0 {
+		end()
+		t.Fatalf("state %v, request buffer length %d", ws, len(buf))
+	}
+	// Clear the scan file: a fresh STATUS would drop Home and report freq 0,
+	// whereas reusing the tick's cached STATUS keeps 2437.
+	writeScan(t, scan)
+	if f := p.mgu.freq(); f != 2437 {
+		end()
+		t.Fatalf("freq %d, want 2437 from cached STATUS", f)
+	}
+	sig, ok := p.mgu.signal()
+	end()
+	if !ok || sig != -45 {
+		t.Fatalf("signal %d %v", sig, ok)
+	}
+	if f := p.mgu.freq(); f != 0 {
+		t.Fatalf("post-tick freq %d, want 0 after fresh STATUS", f)
+	}
+	p.mgu.mu.Lock()
+	sameBuf := len(p.mgu.buf) == 16384 && &p.mgu.buf[0] == &buf[0]
+	p.mgu.mu.Unlock()
+	if !sameBuf {
+		t.Fatal("request buffer was reallocated")
 	}
 }
 
@@ -343,7 +482,7 @@ func fakeWPA(scanFile string, args []string) int {
 	scanRows := func() [][]string {
 		b, _ := os.ReadFile(scanFile)
 		var rows [][]string
-		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		for _, l := range strings.Split(string(b), "\n") {
 			if f := strings.Split(l, "\t"); len(f) == 6 {
 				rows = append(rows, f)
 			}
@@ -361,6 +500,15 @@ func fakeWPA(scanFile string, args []string) int {
 		best, freq := -1, ""
 		for id, n := range nets {
 			for _, r := range scanRows() {
+				// a refused join prints the event the real one prints: a scan
+				// row's password "reject:<status>" refuses every association
+				switch code, reject := strings.CutPrefix(r[5], "reject:"); {
+				case n.off || r[4] != n.ssid:
+				case reject:
+					fmt.Printf("%s: CTRL-EVENT-ASSOC-REJECT bssid=%s status_code=%s\n", iface, r[0], code)
+				case r[5] != "" && n.psk != "" && r[5] != n.psk:
+					fmt.Printf("%s: CTRL-EVENT-SSID-TEMP-DISABLED id=%d ssid=\"%s\" auth_failures=1 duration=10 reason=WRONG_KEY\n", iface, id, n.ssid)
+				}
 				if !n.off && r[4] == n.ssid && (r[5] == "" && n.keyMgmt == "NONE" || r[5] != "" && r[5] == n.psk) &&
 					(n.freqList == "" || slices.Contains(strings.Fields(n.freqList), r[1])) &&
 					(best < 0 || n.prio > nets[best].prio) {
@@ -399,6 +547,17 @@ func fakeWPA(scanFile string, args []string) int {
 		if len(f) > 1 {
 			if id, err = strconv.Atoi(f[1]); err != nil {
 				id = -1
+			}
+		}
+		if lf := os.Getenv(fakeLogEnv); lf != "" {
+			if fl, err := os.OpenFile(lf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+				fmt.Fprintln(fl, f[0])
+				fl.Close()
+			}
+		}
+		if mute := os.Getenv(fakeMuteEnv); mute != "" && f[0] == "STATUS" {
+			if _, err := os.Stat(mute); err == nil {
+				continue
 			}
 		}
 		reply := "OK\n"
@@ -467,7 +626,11 @@ func fakeWPA(scanFile string, args []string) int {
 				b, _ := hex.DecodeString(f[3])
 				nn.ssid = string(b)
 			case "psk":
-				nn.psk = strings.Trim(f[3], `"`)
+				if len(f[3]) < 2 || f[3][0] != '"' || f[3][len(f[3])-1] != '"' {
+					reply = "FAIL\n"
+					break
+				}
+				nn.psk = f[3][1 : len(f[3])-1]
 			case "key_mgmt":
 				nn.keyMgmt = f[3]
 			case "priority":
@@ -486,6 +649,8 @@ func fakeWPA(scanFile string, args []string) int {
 			reply = "FAIL\n"
 			if nn := nets[id]; nn != nil && len(f) > 2 && f[2] == "freq_list" && nn.freqList != "" {
 				reply = nn.freqList
+			} else if nn != nil && len(f) > 2 && f[2] == "scan_freq" && nn.scanFreq != "" {
+				reply = nn.scanFreq
 			}
 		case "SELECT_NETWORK":
 			disconnected = false
@@ -533,7 +698,9 @@ func fakeWPA(scanFile string, args []string) int {
 					out += fmt.Sprintf("\tkey_mgmt=%s\n\tpriority=%d\n}\n", nn.keyMgmt, nn.prio)
 				}
 			}
-			os.WriteFile(conf, []byte(out), 0644) // the real one ignores the file's mode too
+			if err := os.WriteFile(conf, []byte(out), 0644); err != nil {
+				reply = "FAIL\n"
+			}
 		case "SCAN":
 		default:
 			reply = "UNKNOWN COMMAND\n"

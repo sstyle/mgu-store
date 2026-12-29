@@ -2,6 +2,143 @@
 
 ## Unreleased
 
+## 0.8.58
+
+- Install and build apps on Node 8.9.4 (2019 MGU) again: they were refused with "Octal escape sequences are not allowed in strict mode".
+
+## 0.8.57
+
+- Keep other apps’ download caches intact during removal. Report a failed SSH launch once and detect imports after a line without a semicolon when checking on-demand modules.
+
+## 0.8.56
+
+- iDrive 7: when the restarted app manager rejects a first install, the install fails right away with the installer's reason instead of "no registry entry" after 10 minutes. An install that does not finish in time says what the installer is doing.
+
+## 0.8.55
+
+- Repair missing or damaged tool files when reinstalling the same version. Bound the wait for the app manager to start.
+
+## 0.8.54
+
+- Keep app data and registry entries together when recovering a failed update or undoing an install. Package cleanup distinguishes apps whose names end in a version number.
+- Recover interrupted USB repository writes and close the diagnostic session on connection errors.
+- Report a failure to restore read-only mode. Stop the crash wipe guard from waiting indefinitely for an app list or using an incomplete list.
+
+## 0.8.53
+
+- Several components install in one run (`install-batch`): tools share one write to the system partition and one 10 s check of their services. One that fails is put back alone and the others stay installed. A run cut short by a power cut leaves every component installed or put back.
+- `status --json --no-journal` leaves out the units' journals, which take most of its time.
+- The head unit shuts down cleanly after Undo update of an app: the folder the running app still works in is not deleted under it.
+
+## 0.8.52
+
+- iDrive 7: an app-privacy or deploy tool update that changes what the app manager runs shows "Restart pending" and takes effect at the next start of the head unit, with no restart of the app manager and its apps. Apps are installed, updated and removed in place meanwhile. A rollback waits the same way.
+- iDrive 7: the start changes the app manager's two files together, from builds checked first, and keeps the ones before when that fails. When the app manager dies early in its first start on new files, the ones before are back after that one death. `status --json` says so as `fallback.pair`.
+- An app install, update or removal on iDrive 7 is several seconds faster: while the app manager's files have their recorded checksums, app-privacy is not applied and the fallback copy not built again.
+- The head unit setting its clock during a start does not make an in-place install time out or restart the app manager.
+
+## 0.8.51
+
+- Another Store's updater or deploy tool is refused while the MGU Store is installed.
+
+## 0.8.50
+
+- An app the head unit lost is installed again also when storage is low: the repair leaves 16 MiB free on the data partition and 1 MiB on the system partition, an install 512 MiB and 5 MiB.
+- iDrive 7: `fallback relist` turns a lost provisioning fallback on again, so our apps' tiles show; `status --json` reports the loss as `fallback.lost`.
+- `status` shows the free space of the system partition, and why a lost app found no room to be installed again.
+
+## 0.8.49
+
+- On iDrive 8, removing IterioDev Drive Recorder unregisters it at the next start and keeps its data. The Store clears stale recorder overrides so BMW can restore Drive Recorder through Update apps and services.
+
+## 0.8.48
+
+- App installs can reclaim abandoned package copies on the system partition when the deploy tool can identify the interrupted write.
+- Deployment history keeps stock, the three latest snapshots and any snapshot needed for recovery. App and tool rollback versions are separate.
+- Install errors name the system or data partition that lacks space or free inodes.
+
+## 0.8.47
+
+- iDrive 8: oapcontroller's wipe of every app after three MainApp-21 crashes in a row keeps our apps (registry entries, uids, homes and data, driver-profile data, ACLs and tiles); BMW's apps are wiped and installed again. Only the first wipe of a crash row keeps them, and the deletion at the next start after a wipe cut short only when that wipe kept them; a factory reset and every uninstall remove them. The deploy tool sets the guard up on iDrive 8 at its install and at `status` as root, active from the next start; it loads only when the head unit has everything it relies on, is off in safe mode, and `remove-all` takes it out. `status --json` reports it as `wipe_guard` (`state`: `active`, `off` or `pending`, and `reason`).
+- A `status` that puts several names back in recmgr's list (the tools', the safe mode guard's, the crash wipe guard's, after a firmware update gave the stock list back) adds them all in one go; none drops another.
+
+## 0.8.46
+
+- iDrive 8: the provisioning fallback gives our apps what their das lines give them under any provisioning: under BMW's backend provisioning (after **Update apps and services**) each app of ours with its package in place is also listed in `installable_apps` to be installed from that package. MainApp-21 installs an app of ours again at its start when it is not registered, after its supervisor wiped every app or a registry entry was lost, and a queued update goes in at the next start.
+- iDrive 8: the fallback's in-place changes stop for the rest of the boot only when MainApp-21 dies during one of them or within a minute after one, and the tiles stay in any case. A MainApp-21 that restarts for any other reason (the head unit going to sleep soon after waking, say) keeps them on. `status` reports why in-place changes stopped as `mainapp_guard`.
+- iDrive 8: an app of ours whose registry entry does not parse counts as not registered, so it is installed again.
+- The Store, when lost from the app manager and held after its automatic repair, is tried again at the next start of the head unit instead of waiting to be installed from the Store.
+- `mgu-install.js` asks for root's SSH key when the head unit refuses the keys ssh offers by itself, or `--identity` names no file: the SSH root tool (idrive7-8-ssh-root) or the key, in Windows' file dialog or dragged onto the terminal. It uses the key the tool saved and prints its path for `--identity`.
+
+## 0.8.45
+
+- On iDrive 7, tool maintenance keeps the files needed to restore an interrupted Store app update at boot. Duplicate UID claims block cleanup and data moves for the affected apps. Status lists UID claims and identifies unfinished installs.
+
+- `mgu-install.js` keeps a log of every run on the computer (`%LOCALAPPDATA%\mgu-store\logs` on Windows, `~/.cache/mgu-store/logs` elsewhere, the newest 20), names it on its first line and again when the run fails.
+- `mgu-install.js first-install`: a head unit that stops answering during the install is noticed within about a minute, and the run says whether the head unit restarted, the install continues on it by itself, the install may not have finished, or the head unit does not answer, and exits 1. An install already running on the head unit is waited for, saying so, before anything is sent.
+- `mgu-install.js`: a download that fails or gets no data for 30 s is tried again, three times in all.
+
+## 0.8.44
+
+- First installs check available storage, prevent overlapping uploads and clean up interrupted transfers. App and tool installs check room for unpacking, backups and installation.
+- Storage status includes available bytes and free inodes. The boot guard can release 64 MiB of reserved space when storage is critically low.
+
+## 0.8.43
+
+- Safe mode: a restart one of our tools asked for (the Store's, an install's) never counts as a failed start, also on a head unit with `hddmgr`, where `/var/opt` can be read-only before the guard notes the shutdown. Three such restarts in a row, each within 5 minutes of its start, leave our tools running.
+- Comments in the source only; no change on the unit.
+
+## 0.8.42
+
+- `install --older` installs an app older than the installed one, its data carried over, as a rollback does; the updater uses it when the app's source wants that version.
+
+## 0.8.41
+
+- A long answer reaches its reader whole: `status --json` on a head unit with many tools and apps, which passes 256 KB, so the updater reads it and keeps its own update.
+
+## 0.8.40
+
+- Removing, copying and handing over what is in an app's folders (an uninstall or rollback, the homes `status` removes and archives, what an app's new installs set aside, an app's folders moved to its new uid on iDrive 7, an update's copy of an app's folders and its putting back, an iDrive 8 queued change's trash) reaches into them only through folders held open, never through a link and never into a folder swapped in meanwhile, whatever the app moves. Names that are not UTF-8 are removed, copied, archived and moved like any other. A folder put back gets its ACLs, its owner and its mode before it is in place, from within it, while no one else can enter it, and none through a link in it; what a stopped run was filling goes at the next `status`. On iDrive 7, an app's data, key-value storage, shared folder and driver-profile copies move to its new uid together: none moves before all are handed over.
+
+## 0.8.39
+
+- iDrive 8: the Store and Maps on cluster are built without joynr there too (iDrive 8's oap-sdk 50.24.2), which they do not use: about 30% less code to load at each start.
+- iDrive 8: an app update keeps the version before, and `rollback` puts an app back to it in place, its data carried over, as on iDrive 7. The updater's Store trial then puts back a Store update that does not start, and the Store offers Undo update for apps on iDrive 8 while the app manager changes apps in place. A rollback the app manager does not go through fails with the app as it was, or brings the app back with its data at the next start (over the next two when it is installed again first), also when the head unit goes off during it.
+- An app's data folder set aside by a reinstall is recorded before it moves, never moved when it is a link, and kept in root's own folder beside the homes. Handing that data to the app's new uid (the old uid's files, and those of the app's own group) and emptying the folders a reinstall or an iDrive 8 uninstall discards (first moved into root's own folder) reach into them only through folders held open, never through a link and never into another filesystem, whatever the app moves meanwhile; both take a bounded time and are taken up again by a later run.
+
+## 0.8.38
+
+- An app's code cache is made right after its install or update, as the app's own first start would make it, so the first start after an install runs from it, without compiling the app in a second Node within its memory limit. When that fails, the app makes it at its first start as before.
+- The Store and Maps on cluster are built for a fast start on head units whose oap-sdk the deploy tool knows: without joynr and full lodash, which they do not use (about half the code), and with their start-up steps side by side. On another oap-sdk they are built as before.
+- A source package's `onDemand` modules ship beside the app's bundle and load when the app first uses them.
+
+## 0.8.37
+
+- iDrive 7: when the app manager rejects an app's install or update, the failure says what failed inside it, not only its code (`UPDATE_FAILED`). When the apps on the head unit already reserve more disk space than it gives all apps, which makes the app manager refuse every install and update, the failure names the apps that reserve the most.
+
+## 0.8.36
+
+- iDrive 7: an app update cut short by the head unit going off is put back as it was before at the next start, before the app manager starts, so the app keeps its uid and data instead of being installed again under a new uid; the update can then be installed again from the Store. The registry entry is written whole, so a power cut never leaves half of it.
+- iDrive 7: when the app manager runs an app under a new uid anyway, the app's data, its key-value storage and its copies in the driver profiles' folders move to the new home while the app does not run; what the new install had there is kept beside it. Data that cannot be moved keeps its old home.
+- iDrive 7: `status` removes the homes the app manager left behind when it installed a Store app again under a new uid, with their copies in the driver profiles' folders, which frees their uids for new apps and updates, the head unit's own included. Only apps the Store installed, beyond doubt, are cleaned up; the homes of BMW's own apps and every other app are left as they are. Each home's data is archived first; a home whose data cannot be archived stays. A uid still held by the profiles' encrypted storage is freed at once when no other uid is left, else at the next start.
+- iDrive 7: an app's removal whose uid the app manager has meanwhile given to another app leaves that app alone, and no restore or rollback puts back a registry entry whose uid another app holds.
+
+## 0.8.35
+
+- When the car's clock is behind the time tools were installed (the clock was set back, or reset by a battery disconnect), their "Restart pending" ends with the next start of the head unit instead of showing at every start.
+
+## 0.8.34
+
+- On iDrive 8 after the car's sync with BMW's backend, an app update that could not be installed at once keeps the installed version, with its data, and installs after the next start, instead of going back to the installed version at every second start.
+
+## 0.8.33
+
+- Uses less background CPU, memory, and flash wear during normal driving, boot, shutdown, and installs, and uploads kits faster when installing from a computer (including Linux systems without `ifconfig`).
+
+## 0.8.32
+
+- Installs, updates, backups and status checks use less memory and storage writes, and finish faster on the head unit. `mgu-install.js` downloads packages in parallel, uploads the fallback tool once during uninstall, and keeps failed removals isolated from earlier tools.
+
 ## 0.8.31
 
 - `status --json` names the files its answer rests on, so a caller can keep the answer until one of them changes.
